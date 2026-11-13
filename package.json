@@ -24,6 +24,7 @@
   },
   "files": [
     "index.js",
+    "client.js",
     "lib/**",
     "cordis.patch.yml",
     "LICENSE",
@@ -34,11 +35,15 @@
   },
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./package.json": "./package.json"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
     },
     "compatibility": {
       "dsh": ">=0.2.2-rc.1 <0.3.0",
@@ -55,6 +60,9 @@
     "@deepseek-ai/cordis": "^4.0.1",
     "@deepseek-ai/schemastery": "^3.18.5",
     "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-tool-executor-native": ">=0.2.2-rc.1 <0.3.0"
+    "@deepseek-ai/dsh-tool-executor-native": ">=0.2.2-rc.1 <0.3.0",
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.1 <0.3.0",
+    "@deepseek-ai/dsh-home-paths": ">=0.2.2-rc.1 <0.3.0",
+    "@deepseek-ai/dsh-client-ui-primitives": "*"
   }
 }
