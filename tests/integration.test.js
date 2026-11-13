@@ -335,6 +335,89 @@ test("翻译失败时降级为英文检索且不抛错", async () => {
 });
 
 // ============================================================
+// preset 层工具（生产实测踩到的坑）
+// ============================================================
+
+test("注册在 preset 层的工具也会被影子代理覆盖", async () => {
+  const ctx = new Context();
+  await ctx.plugin(SystemPrompt);
+  await ctx.plugin(ToolsService);
+
+  // global 层工具
+  ctx.tools.register(makeTool("read", "Read a file"));
+
+  // preset 层：preset scope 是 agent 的父 scope
+  const preset = { id: "preset-1" };
+  const presetScope = createScope(ctx, preset);
+  await presetScope.ctx.plugin({
+    name: "preset-tools",
+    inject: ["tools"],
+    apply(pctx) {
+      pctx.tools.register(makeTool("bash", "Run a command"));
+    },
+  });
+
+  const agent = { id: "a1" };
+  const agentScope = createScope(ctx, agent, { parent: preset });
+  await agentScope.ctx.plugin({
+    name: "gateway",
+    inject: ["tools", "systemPrompt"],
+    apply(gatewayCtx) {
+      const dispose = installOnAgent(gatewayCtx, SETTINGS, { agent });
+      gatewayCtx.effect(() => dispose, "test: 清理");
+    },
+  });
+
+  const signal = new AbortController().signal;
+  const toolSet = await ctx.tools.resolve({ agent, modelSelection: {}, signal });
+  const assembly = await ctx.systemPrompt.assemble({ agent, scope: agent, modelSelection: {}, toolSet });
+
+  assert.deepEqual(
+    assembly.tools.map((t) => t.name).sort(),
+    ["tool_activate", "tool_search"],
+    "preset 层的 bash 必须被屏蔽，否则模型仍看得见全部工具",
+  );
+  assert.equal(ctx.tools.executable("bash", agent, toolSet), undefined, "preset 层工具应调不到");
+  assert.equal(ctx.tools.executable("read", agent, toolSet), undefined, "global 层工具应调不到");
+});
+
+test("tool_search 能搜到注册在 preset 层的工具", async () => {
+  const ctx = new Context();
+  await ctx.plugin(SystemPrompt);
+  await ctx.plugin(ToolsService);
+
+  const preset = { id: "preset-1" };
+  const presetScope = createScope(ctx, preset);
+  await presetScope.ctx.plugin({
+    name: "preset-tools",
+    inject: ["tools"],
+    apply(pctx) {
+      pctx.tools.register(makeTool("bash", "Run a shell command"));
+    },
+  });
+
+  const agent = { id: "a1" };
+  const agentScope = createScope(ctx, agent, { parent: preset });
+  await agentScope.ctx.plugin({
+    name: "gateway",
+    inject: ["tools", "systemPrompt"],
+    apply(gatewayCtx) {
+      const dispose = installOnAgent(gatewayCtx, SETTINGS, { agent });
+      gatewayCtx.effect(() => dispose, "test: 清理");
+    },
+  });
+
+  const signal = new AbortController().signal;
+  const toolSet = await ctx.tools.resolve({ agent, modelSelection: {}, signal });
+  const definition = ctx.tools.executable("tool_search", agent, toolSet);
+  const result = await definition.execute({ query: "bash" }, {
+    agent, signal, callId: "c1", rootCallId: "c1", name: "tool_search",
+    arguments: { query: "bash" }, token: Symbol("t"), deferContext() {}, concludeTurn() {},
+  });
+  assert.ok(result.hits.some((hit) => hit.name === "bash"), "preset 层工具应在目录里");
+});
+
+// ============================================================
 // 假 LLM 流
 // ============================================================
 

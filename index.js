@@ -98,7 +98,9 @@ export function installOnAgent(ctx, config, options = {}) {
   const tools = ctx.tools;
   const activated = new Set();
   const reserved = new Set(CATALOG_TOOL_NAMES);
-  const shadows = new ShadowRegistry({ tools, activated, reserved });
+  // scope 传 agent：工具可能注册在 preset 层（agent 的父 scope），
+  // 只看 global 层会漏掉它们，那些工具就永远不被代理覆盖、始终可见。
+  const shadows = new ShadowRegistry({ tools, activated, reserved, scope: options.agent });
 
   const store = options.dshHome === undefined
     ? null
@@ -120,12 +122,28 @@ export function installOnAgent(ctx, config, options = {}) {
   });
 
   /**
-   * 取出当前 root 工具集（不含 agent scope 的影子代理与目录工具）。
+   * 当前作用域的工具视图。
+   *
+   * 有 agent 时走 `view(agent)`（agent → preset → global 全链）；没有时退回
+   * global 视图（单测与无 agent 上下文的场景）。
+   * @returns {{visible: Map<string, object>, knownNames: Set<string>, restrictableNames: Set<string>}} 视图。
+   */
+  function scopeView() {
+    return options.agent === undefined ? tools.view(undefined) : tools.view(options.agent);
+  }
+
+  /**
+   * 取出当前作用域的工具集（agent → preset → global 全链）。
+   *
+   * **必须用 agent scope 全链而不是 global 层**：DSH 的 scope 链是
+   * 「agent → preset → … → global」，生产 web profile 里大部分内置工具注册在
+   * preset 层。只看 global 层会漏掉它们，翻译索引与影子代理都会漏。
+   *
    * @returns {Map<string, string>} 工具名 → 描述。
    */
   function liveTools() {
     const live = new Map();
-    for (const [name, definition] of tools.view(undefined).visible) {
+    for (const [name, definition] of scopeView().visible) {
       if (reserved.has(name)) continue;
       live.set(name, String(definition.description ?? ""));
     }
@@ -308,7 +326,7 @@ export function installOnAgent(ctx, config, options = {}) {
         const requested = Array.isArray(args.names) ? args.names.map(String) : [];
         if (requested.length > 0) {
           for (const name of requested) {
-            const definition = tools.view(undefined).visible.get(name);
+            const definition = scopeView().visible.get(name);
             if (definition === undefined) continue;
             store?.remove([name]);
           }
@@ -417,7 +435,7 @@ export function apply(ctx, config) {
 
   // 每个 Agent 各自挂一份网关：影子代理必须建在 agent scope，
   // 否则与 root 的同名注册冲突（`tool "X" is already registered`）。
-  ctx.on("agent/created", ({ agent }) => {
+  ctx.on("agent/created", ({ agent, source }) => {
     const scopeCtx = agent.ctx;
     const fiber = scopeCtx.plugin({
       name: "tool-registry-gateway",
