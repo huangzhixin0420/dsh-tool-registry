@@ -103,6 +103,9 @@ get description() { return live()?.description ?? definition.description; }
 
 ## 安装
 
+> **安装会改变该 profile 的工具可见性**（模型只看到目录工具，直到逐个激活）。
+> 请在**隔离实例**上先验证；装到生产 profile 前先确认。
+
 ```bash
 # 1. 装进 profile
 cd ~/.dsh/profiles/<profile>
