@@ -1,0 +1,7 @@
+# 标准 DSH bundle 入口；安装器据此挂载 Cordis 插件。
+# 默认关闭：按需加载会改变模型可见的工具集，需要显式启用。
+- insert:
+    - id: tool-registry
+      name: dsh-tool-registry
+      config:
+        enabled: false
