@@ -3,52 +3,104 @@
  *
  * 行为：
  * 1. 插件在**每个 Agent 的 scope** 上挂载（`agent/created`），不影响 root 视图；
- * 2. 为 root 上已注册的工具建立同名影子代理，影子带 `when` 条件：
- *    未激活 → 既不进模型可见集，也调不到（`executable()` 返回 undefined）；
- * 3. 模型通过 `tool_search` 检索目录、`tool_activate` 激活工具；
- *    激活在**下一步**生效（准入在步首 `preStep` 解析）；
- * 4. 目录工具自身永久常驻（不挂 `when`）。
+ * 2. 用定制 DSH `tools.restrict({ allow, includeOwn: true })` 统一门控普通内置、
+ *    MCP、Team 及其他 Agent own 层工具。allow = 仍注册的两个目录工具 + 已激活且
+ *    仍存在的受管工具；未激活工具既不进模型可见集，也调不到。目录来自
+ *    `tools.catalog(scope)` 的注册全集，不受 restriction/when 影响；
+ * 3. 模型通过 `tool_search` 检索目录、`tool_activate` 激活工具；激活在下一次
+ *    准入刷新后生效（`tool_activate` 执行尾与 `tool_search` 执行头都会刷新；
+ *    DSH 的 `tools.resolve()` 每步重算 view，刷新后自然进入下一步的 admitted 集）；
+ * 4. 只有 `tool_search`、`tool_activate` 常驻；`run_code` 是保留传输名，不注册、
+ *    不激活、不进入 restriction。
  *
- * 检索索引：工具的 description 多为英文而模型用中文检索，纯字形匹配跨不过
- * 中英鸿沟（实测零命中 14/18）。因此插件用**会话当前的模型**把工具描述
- * 译成中英双关键词，缓存到 `~/.dsh/storages/tool-registry/catalog.json`，
- * 检索时按「名称 / 中文关键词 / 英文关键词 / 中文摘要 / 英文描述」五域
- * 加权打分，并做词组匹配。工具增减靠描述指纹增量比对，只重译变化的部分。
+ * 历史：初版为继承层工具建**同名影子代理**注册回 Agent 层，用 `when` 条件门控。
+ * 该方案与任何在 Agent 层注册同名工具的插件相撞（`tool "<name>" is already
+ * registered in this scope`），且撞名与时序无关——2026-11-14 生产 web profile 与
+ * `dsh-experimental-tool-agent-team` 的 `send_message` 相撞，导致新建会话失败。
+ * 已废弃，现为上面的 restrict 准入层（见 `lib/shadow.js` 模块注释的完整分析）。
  *
- * 源码核实（DSH 0.2.2-rc.1）：
- * - `when` 条件在 `tools.resolve()` 里逐工具求值，未通过的进不了 admitted 集合：
- *   `dsh-tools/lib/index.js:542-558`；
- * - `when` 通过的注册会被 `executable()` 拒绝：
- *   `dsh-tools/lib/index.js:530-534`；
- * - 步首顺序是 `tools.resolve()` → `systemPrompt.assemble({toolSet})`，
- *   所以 `when` 过滤后的集合直接决定发给模型的工具列表：
- *   `dsh-agent-loop/lib/index.js:673-683`；
+ * 目录与中文增强：`tool_search` 每次执行时仍从实时注册全集
+ * （`ShadowRegistry.catalogTools()`）构造条目并按名称稳定排序；空查询按目录分页。
+ * 默认 `autoMetadata=true` 时，root 协调器对 `name + 内容签名` 在后台单飞生成
+ * 中文 `cnSummary/cnKeywords`，成功后原子写入
+ * `$DSH_HOME/storages/tool-registry/search-metadata.json`。搜索热路径只同步装饰
+ * 已命中的实时条目并立即返回，**零等待**：不 `await` 模型或缓存写盘；失败降级为
+ * 原有本地检索。`autoMetadata=false` 时连 `dshHomePath()` 都不调用，完全本地，
+ * 不读缓存、不写缓存、不调 LLM。缓存只增强中文召回，不决定工具存在、可见性、
+ * 执行权或输出描述。
+ *
+ * 检索按查询语言分流：含汉字的查询走混合分词 token 覆盖召回 + 名称/英文描述
+ * 整段子串 + 随包静态中文词条（`lib/static-lexicon.js`）+ 当前签名命中的生成
+ * 中文元数据（当前签名始终优先）+ 同名最近变体兜底；token 覆盖规则由
+ * `lib/chinese-lexicon.js`（本地 `segmentit` 分词）与 `lib/tool-catalog.js`
+ * 的准入规则决定——强字段（名称/静态别名/动态关键词）至少命中一个查询 token，
+ * 2–4 个有效 token 要求全覆盖，>4 个 token 要求覆盖率 ≥0.6；英文/中文描述与
+ * 摘要只参与覆盖统计，不能单独召回。不含汉字的查询走按词匹配
+ * （分词 + 轻量词形归一 + 确定性相关性排序 + 内置工具英文别名，
+ * `lib/english-lexicon.js`），**绝不读取中文字段**，命中集与顺序逐字不变。
+ * 生成词表就绪后中文结果允许新增命中与确定性重排，但既有基准/ holdout 的
+ * 期望工具不得丢失；新工具首次出现时存在「首次搜索本地兜底 → 后台生成 →
+ * 后续搜索命中」的中文冷启动窗口。旧「同步翻译目录到 catalog.json、reindex
+ * 重建」链未恢复。
+ *
+ * 中文检索口径更正（0.2.1）：旧「40 条真实模型基准 40/40」测的是**模型看完整
+ * 目录后选工具**，不是检索命中；按真实匹配路径实测，0.2.0 的中文查询
+ * `withHits=0/40`。词表即为此补上，同口径实测 40/40。
+ * 注意 40 条基准与词表**部分同源**（24 条 verbatim 与约 65% 词条同出旧翻译缓存），
+ * 40/40 不代表泛化率；泛化由独立 holdout（47 条，`tests/search-holdout.test.js`）
+ * 度量。
+ *
+ * 英文检索口径更正（0.2.2）：0.2.1 对英文只做**整段子串**匹配，50 条英文自然语言
+ * 查询实测仅召回 5 条（`natural` 组 0/18），`read file` 都搜不到 `read`（report §10）。
+ * 0.2.2 改为按词匹配 + 词形归一 + 相关性排序，同一 50 条实测 50/50
+ * （`tests/search-english.test.js`）。英文路径不受中文词表或生成元数据影响，
+ * 命中集与顺序逐字不变；含汉字的查询保留旧本地命中，生成词表就绪后允许新增
+ * 命中与确定性重排（中文 40/40、holdout 47/47 的期望命中不回退）。
+ *
+ * 激活策略（0.2.3）：`tool_search` / `tool_activate` 的 **description** 明确要求
+ * 「只在缺能力时搜索、只激活最小必要集、不预激活、不叠加重叠工具、bash 足够时
+ * 只激活 bash」，末页 footer 保留一句同义短提醒。**只改提示文本，不改检索与激活
+ * 逻辑**——不注入系统提示，准入/分页/排序行为与 0.2.2 完全一致。
+ *
+ * 源码核实（DSH 0.2.2-rc.3.unified.1）：
+ * - `catalog(scope)` 返回近者覆盖后的注册全集；`restrict({ includeOwn: true })`
+ *   同时过滤继承层与 own 层，而 `view()` 仍是可见性与执行的唯一准入源；
+ * - 步首顺序是 `tools.resolve()` → `systemPrompt.assemble({toolSet})`，`resolve()`
+ *   每步按当前注册表重算 admitted 集（`dsh-agent-loop/lib/index.js:673-683`），
+ *   所以准入刷新后，下一步的模型可见集随之更新；
  * - `describe()` 无需裁剪：`executor.describe(this.definitions(scope, toolSet))`
  *   拿到的已是 admitted 集合（`dsh-tools/lib/index.js:418-424`）。
- * - 后台调 LLM 的先例：`ctx.llm.stream(options)` + `BlockAssembler` 读流，
- *   provider/model 取自 `agent.session.requestHeader().config`，
- *   见 `dsh-experimental-auto-review/lib/index.js:484-519`。
  *
  * 生命周期坑：
- * - 代理必须建在 **agent scope**，不能建在 root——root 上同名注册会抛
- *   `tool "X" is already registered`（同层重名禁止）；
+ * - 网关必须建在 **agent scope**；root 视图不受影响；
  * - 资源清理要注册进 `agent.ctx.effect(...)`；`agent/disposed` 触发时 scope
  *   已 dispose，此时再注册会抛 `cannot create effect on inactive context`；
- * - `tools/change` 回调里不能注册代理（register → change → register 无限递归）。
+ * - 不能在 `tools/change` 回调里做注册类操作（register/restrict → change →
+ *   register 无限递归），准入刷新挂在目录工具执行点与安装点。
  *
  * @module dsh-tool-registry
  */
 
-import path from "node:path";
+import { dshHomePath } from "@deepseek-ai/dsh-home-paths";
 import z from "@deepseek-ai/schemastery";
 import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
 import { defineTool } from "@deepseek-ai/dsh-tools";
-import { dshHomePath } from "@deepseek-ai/dsh-home-paths";
-import { DEFAULT_LIMIT, DEFAULT_SUMMARY_LENGTH, readConfig } from "./lib/catalog.js";
-import { CatalogStore } from "./lib/catalog-store.js";
-import { searchEntries } from "./lib/indexer.js";
+import { readConfig } from "./lib/catalog.js";
+import { MetadataCoordinator } from "./lib/metadata-coordinator.js";
+import { MetadataStore } from "./lib/search-metadata.js";
+import { restoreActivated } from "./lib/activation-history.js";
+import { installExecutor } from "./lib/executor.js";
 import { ShadowRegistry } from "./lib/shadow.js";
-import { chunkTools, translateTools } from "./lib/translator.js";
+import {
+  DEFAULT_LIMIT,
+  MAX_DESCRIPTION_LENGTH,
+  matchEntries,
+  normalizePageArgs,
+  oneLineSummary,
+  paginate,
+} from "./lib/tool-catalog.js";
+
+const CJK_QUERY = /[\u3400-\u4dbf\u4e00-\u9fff]/;
 
 /** 插件名。 */
 export const name = "dsh-tool-registry";
@@ -59,8 +111,40 @@ export const inject = ["agents", "tools", "systemPrompt"];
 /** 目录工具自身的名字；它们不参与代理，也不受激活状态影响。 */
 export const CATALOG_TOOL_NAMES = Object.freeze(["tool_search", "tool_activate"]);
 
-/** 缓存文件相对 DSH home 的位置。 */
-export const CACHE_RELATIVE_PATH = "storages/tool-registry/catalog.json";
+/**
+ * 在 root 上构造本实例专属的元数据缓存与协调器。
+ *
+ * 构造一律 fail-open：路径、store、协调器任一初始化异常都按现有插件日志
+ * 契约只记 warning，返回 `undefined`，让网关按旧纯本地路径继续安装。
+ * `load()` 的异常单独记录：这是按空缓存继续，不丢掉已构造的 store/协调器。
+ * autoMetadata=false、enabled=false 时本函数根本不会被调用，因此路径解析、
+ * 缓存读盘、协调器构造与后台 LLM 依赖全部零访问。
+ *
+ * @param {object} ctx - root 插件上下文。
+ * @returns {{store: MetadataStore, coordinator: MetadataCoordinator} | undefined}
+ */
+function createMetadataRuntime(ctx) {
+  try {
+    const file = dshHomePath("storages", "tool-registry", "search-metadata.json");
+    const store = new MetadataStore({ file, logger: ctx.logger });
+    // 启动读盘失败只代表按空缓存继续，内存 store 与协调器仍然可用；单独
+    // 吞掉它，不让一次 ENOENT/损坏文件连带丢掉后台生成能力与卸载清理。
+    try {
+      store.load();
+    } catch (error) {
+      ctx.logger?.warn?.(
+        `dsh-tool-registry: 自动中文元数据初始化失败，已降级为纯本地检索：${error?.message ?? String(error)}`,
+      );
+    }
+    const coordinator = new MetadataCoordinator({ store, logger: ctx.logger });
+    return { store, coordinator };
+  } catch (error) {
+    ctx.logger?.warn?.(
+      `dsh-tool-registry: 自动中文元数据初始化失败，已降级为纯本地检索：${error?.message ?? String(error)}`,
+    );
+    return undefined;
+  }
+}
 
 /**
  * 插件配置。
@@ -68,215 +152,90 @@ export const CACHE_RELATIVE_PATH = "storages/tool-registry/catalog.json";
 export const Config = z.object({
   /** 是否启用按需加载。 */
   enabled: z.boolean().default(false).volatile(),
-  /** 目录条目里工具描述的截断长度。 */
-  summaryLength: z.number().default(DEFAULT_SUMMARY_LENGTH).volatile(),
-  /** 单次 `tool_search` 默认返回条数。 */
-  defaultLimit: z.number().default(DEFAULT_LIMIT).volatile(),
-  /** 是否自动调用会话当前的模型翻译工具目录（关闭则只用英文描述检索，零 LLM 成本）。 */
-  autoTranslate: z.boolean().default(true).volatile(),
+  /** 是否后台生成并缓存中文检索元数据；默认开启。关闭后完全本地：连
+   * dshHomePath()、缓存读写与 LLM 后台任务都不访问；开启时搜索热路径仍零等待。 */
+  autoMetadata: z.boolean().default(true).volatile(),
 });
-
-/**
- * 解析缓存文件路径。
- * @param {string} dshHome - DSH home 目录。
- * @returns {string} 绝对路径。
- */
-export function cachePath(dshHome) {
-  return path.join(dshHome, CACHE_RELATIVE_PATH);
-}
 
 /**
  * 在一个 Agent 的 scope 上安装按需加载网关。
  * @param {object} ctx - agent scope 的插件上下文。
- * @param {object} config - 规范化后的配置。
+ * @param {object} config - 规范化后的配置（只有 `enabled`）。
  * @param {object} [options] - 附加选项。
- * @param {string} [options.dshHome] - DSH home 目录；给了就用落盘缓存。
- * @param {object} [options.agent] - Agent 实例；给了才能调 LLM 翻译。
+ * @param {object} [options.agent] - Agent 实例。
+ * @param {object} [options.metadataCoordinator] - Task 2 的可选协调器；缺省时完全
+ *   不读取缓存、不调度后台任务，目录检索保持旧纯本地路径。
  * @returns {() => void} 卸载函数。
  */
 export function installOnAgent(ctx, config, options = {}) {
   const tools = ctx.tools;
   const activated = new Set();
   const reserved = new Set(CATALOG_TOOL_NAMES);
-  // scope 传 agent：工具可能注册在 preset 层（agent 的父 scope），
-  // 只看 global 层会漏掉它们，那些工具就永远不被代理覆盖、始终可见。
-  const shadows = new ShadowRegistry({ tools, activated, reserved, scope: options.agent });
-
-  const store = options.dshHome === undefined
-    ? null
-    : new CatalogStore({ file: cachePath(options.dshHome), logger: ctx.logger });
-
-  /** 无落盘缓存时的内存目录（无翻译关键词，只有英文描述）。 */
-  const memoryEntries = new Map();
-
-  /** 翻译失败时的降级提示（给模型看）。 */
-  let translateError;
-
-  // executor 只是原样委托：模型可见的工具集合由 `when` 门控后的 toolSet 决定，
-  // executor 不做额外裁剪。原生 executor 已被 root 占用（同一 scope 只能有一个
-  // executor），所以这里必须自带一份 delegate 而不是复用 root 的实例。
-  const delegate = new NativeToolExecutor(ctx);
-  tools.setExecutor({
-    describe: (visible) => delegate.describe(visible),
-    execute: (input) => delegate.execute(input),
-  });
-
-  /**
-   * 当前作用域的工具视图。
-   *
-   * 有 agent 时走 `view(agent)`（agent → preset → global 全链）；没有时退回
-   * global 视图（单测与无 agent 上下文的场景）。
-   * @returns {{visible: Map<string, object>, knownNames: Set<string>, restrictableNames: Set<string>}} 视图。
-   */
-  function scopeView() {
-    return options.agent === undefined ? tools.view(undefined) : tools.view(options.agent);
-  }
-
-  /**
-   * 取出当前作用域的工具集（agent → preset → global 全链）。
-   *
-   * **必须用 agent scope 全链而不是 global 层**：DSH 的 scope 链是
-   * 「agent → preset → … → global」，生产 web profile 里大部分内置工具注册在
-   * preset 层。只看 global 层会漏掉它们，翻译索引与影子代理都会漏。
-   *
-   * @returns {Map<string, string>} 工具名 → 描述。
-   */
-  function liveTools() {
-    const live = new Map();
-    for (const [name, definition] of scopeView().visible) {
-      if (reserved.has(name)) continue;
-      live.set(name, String(definition.description ?? ""));
-    }
-    return live;
-  }
-
-  /**
-   * 把缓存里的目录补全成检索条目：英文描述取自当前工具集（保证最新）。
-   *
-   * 没有落盘缓存时（单测、无 dshHome）退化为「只用当前工具集」——此时没有
-   * 翻译关键词，检索只能靠英文描述，但不会崩。
-   * @param {Map<string, string>} live - 当前工具集。
-   * @returns {Array<object>} 目录条目。
-   */
-  function buildEntries(live) {
-    if (store === null) {
-      return [...live.entries()].map(([name, enDesc]) => ({
-        name,
-        enDesc,
-        cnSummary: "",
-        cnKeywords: [],
-        enKeywords: [],
-      }));
-    }
-    const entries = [];
-    for (const [name, entry] of store.entries) {
-      const enDesc = live.get(name);
-      if (enDesc === undefined) continue;
-      entries.push({
-        name,
-        enDesc,
-        cnSummary: entry.cnSummary,
-        cnKeywords: entry.cnKeywords,
-        enKeywords: entry.enKeywords,
-      });
-    }
-    return entries;
-  }
-
-  /**
-   * 增量同步缓存：把新增/描述变化的工具送去翻译，退出的工具直接移除。
-   * @param {Map<string, string>} live - 当前工具集。
-   * @param {boolean} force - 强制重译全部。
-   * @returns {Promise<void>} 完成即 resolve；失败不抛出（降级）。
-   */
-  async function syncCatalog(live, force = false) {
-    if (store === null) {
-      // 无落盘缓存：不翻译，直接用内存目录（无关键词，仅英文描述可检索）。
-      memoryEntries.clear();
-      for (const [name, description] of live) {
-        memoryEntries.set(name, { enDesc: description });
+  // 可选增强：只有 Task 4 注入协调器时才同步调度后台生成。调用本身对所有查询
+  // 都发生；返回值是否附加 cn* 字段由调用点在 query 分类后决定，避免英文/空查询
+  // 读取这些字段。工具存在与准入始终由实时 catalog 决定。
+  const metadataCoordinator = options.metadataCoordinator;
+  const resolveMetadata = typeof metadataCoordinator?.resolveEntries === "function"
+    ? (entries) => {
+      try {
+        const resolved = metadataCoordinator.resolveEntries(entries, { ctx, agent: options.agent });
+        // 协调器故障/非法返回不得让搜索失败。这里不读取 cn* 字段：非 CJK 分支
+        // 完全忽略 resolved，CJK 分支再按位置与名字提取中文字段。
+        return Array.isArray(resolved) && resolved.length === entries.length ? resolved : entries;
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-tool-registry: 中文元数据协调失败，已降级为实时本地检索：${error?.message ?? String(error)}`);
+        return entries;
       }
-      return;
     }
-    const diff = store.diff(live);
-    store.remove(diff.removed);
-    if (diff.removed.length > 0) store.save();
+    : (entries) => entries;
+  // 准入层：用 `restrict({ allow, includeOwn: true })` 掩蔽全部未激活工具，
+  // **不注册任何同名工具**，因此不会与 Agent 层自身注册的工具（Team、MCP 等）撞名。
+  // 传 ctx（含 scope 与 logger）：sync 恢复失败/恢复成功都要留可观察告警。
+  const shadows = new ShadowRegistry({ tools, activated, reserved, ctx, scope: options.agent });
 
-    const stale = force ? [...live.keys()] : [...diff.added, ...diff.changed];
-    if (stale.length === 0) return;
-    if (!config.autoTranslate) {
-      translateError = `autoTranslate 已关闭，${stale.length} 个工具未建立检索索引（仅能用英文原描述检索）`;
-      return;
-    }
-    if (options.agent === undefined) {
-      translateError = "取不到 Agent，无法调用模型翻译工具目录";
-      return;
-    }
-    try {
-      const pending = stale.map((name) => ({ name, description: live.get(name) ?? "" }));
-      const translated = [];
-      for (const batch of chunkTools(pending)) {
-        const items = await translateTools({ ctx, agent: options.agent, tools: batch });
-        for (const item of items) {
-          const source = pending.find((tool) => tool.name === item.name);
-          if (source === undefined) continue;
-          translated.push({ ...item, description: source.description });
-        }
-      }
-      store.applyTranslations(translated);
-      store.save();
-      translateError = undefined;
-      if (translated.length < pending.length) {
-        translateError = `${pending.length - translated.length} 个工具翻译失败，仍可用英文原描述检索`;
-      }
-    } catch (error) {
-      translateError = `目录翻译失败（${error?.message ?? error}），当前仅能用英文原描述检索`;
-    }
-  }
+  // resume 激活恢复（同步收集，恢复异常只警告）：把历史里「仍存在且受管」的
+  // 工具名并入 activated，随首次准入 sync 一起生效。恢复是体验增强，绝不能
+  // 让会话创建失败；读取失败时 activated 保持为空，模型可重新检索激活。
+  restoreActivated(options.agent, activated, (name) => shadows.managedNames().includes(name), ctx.logger);
 
-  /** 翻译进行中的 promise，避免并发重复翻译。 */
-  let translating;
-
-  /**
-   * 保证索引是最新的（必要时触发翻译）。
-   * @param {boolean} force - 强制重译。
-   * @returns {Promise<void>} 完成即 resolve。
-   */
-  function ensureIndexed(force = false) {
-    if (translating !== undefined) return translating;
-    const live = liveTools();
-    translating = syncCatalog(live, force).finally(() => {
-      translating = undefined;
-    });
-    return translating;
-  }
+  // executor 自动检测（Task 3）：默认不接管第三方/部署 executor——
+  // 生产 root 常驻 native executor（dsh-base patch），此时 delegate 会抢走
+  // scoped 选择链上的调用，绝不能装。只有链上确实没有 executor（隔离 spike
+  // 实证：resolve/assemble/execute 全部抛 ToolExecutorUnavailableError）才补
+  // 最小 delegate，否则目录工具连 schema 都渲染不出来。
+  //
+  // **顺序很关键**：安装放在下面（两个 register 与首次 `shadows.sync(ctx)`
+  // 全部成功之后）才执行——cordis 的 `ctx.effect` 工厂在 apply 同步栈立即
+  // 运行，所以 effect 的书写位置就是执行位置。
+  // `setExecutor` 的清理只把 `record.executor` 置空，而 `selectExecutor` 沿
+  // scope 链遇到该 record 就 break、**不会回退到 root**
+  // （`dsh-tools/lib/index.js:626-634`，隔离探针实测：释放后
+  // `TOOL_EXECUTOR_UNAVAILABLE` 且 scoped record 仍留在 map 里）。
+  // 因此半途失败绝不能先占这个槽位，否则该会话**永久**不可用。
 
   const searchTool = defineTool({
     name: "tool_search",
     description:
-      "Search the tool catalog by keyword. Returns matching tool names with a one-line summary. "
-      + "Use it to discover tools that are not currently callable; then call tool_activate with the names you need. "
-      + "Chinese and English keywords both work.",
+      "Search the tool catalog only when the current task needs a capability you do not already have. "
+      + "Returns tool names with one-line descriptions. "
+      + "Call with an empty query to page through the whole catalog (stable name order); "
+      + "with a query, tools whose name, English description, or built-in Chinese alias matches are returned. "
+      + "Consider only the essential tools the task requires, then activate the smallest set needed to finish it. "
+      + "Do not pre-activate tools, and do not stack tools that overlap in function for backup or convenience. "
+      + "If bash alone can complete the task, activate only bash and no other specialized tool.",
     parameters: {
       query: {
         type: "string",
         required: true,
-        description: "Keyword(s) matched against tool names, Chinese keywords and English keywords.",
+        description: "Empty string to browse the catalog, or keyword(s) matched against tool names, English descriptions, and built-in Chinese aliases.",
       },
       limit: {
         type: "number",
-        description: `Maximum number of results (default ${config.defaultLimit}, max 30).`,
+        description: `Page size (1-50, default ${DEFAULT_LIMIT}).`,
       },
-      reindex: {
-        type: "boolean",
-        description:
-          "Rebuild the search index for the named tools (or all tools when names is empty) "
-          + "by asking the current model to re-translate them. Use when a search returned nothing useful.",
-      },
-      names: {
-        type: "array",
-        items: { type: "string" },
-        description: "Tool names to rebuild the index for. Required when reindex is true; empty means all tools.",
+      offset: {
+        type: "number",
+        description: "Page start index for the empty-query browse; use nextOffset from the previous page.",
       },
     },
     output: {
@@ -298,61 +257,76 @@ export function installOnAgent(ctx, config, options = {}) {
             },
           },
           total: { type: "integer", required: true },
-          truncated: { type: "boolean", required: true },
-          indexed: { type: "integer", required: true },
-          notice: { type: "string" },
+          offset: { type: "integer", required: true },
+          // DSH schema 编译器不支持 type 数组（"must be string/…/or use oneOf"），
+          // nullable 用 oneOf 表达：nextOffset 必须显式存在，值为整数或 null。
+          nextOffset: { oneOf: [{ type: "integer" }, { type: "null" }], required: true },
         },
       },
       render: (_args, value) => {
         if (value.hits.length === 0) {
-          const hint = value.notice === undefined
-            ? "Try a different keyword, or call tool_search with reindex=true to rebuild the index."
-            : value.notice;
-          return [{ type: "text", text: `No matching tools. ${hint}` }];
+          // 两种空结果要区分：
+          // - 空查询（浏览目录）翻页越界：目录本身非空，提示用 nextOffset 回到
+          //   有效的页；查询串不是匹配问题。
+          // - 非空查询无命中：提示改用空查询浏览目录（目录始终可翻页）。
+          if (value.offset > 0) {
+            return [{ type: "text", text: "No tools at this offset — the page is past the end of the catalog. Call tool_search with an empty query and no offset to start from the first page." }];
+          }
+          return [{ type: "text", text: "No matching tools. Call tool_search with an empty query (\"\") to browse the whole catalog." }];
         }
         const lines = value.hits.map((hit) => `- ${hit.name}${hit.activated ? " (already activated)" : ""}: ${hit.description}`);
-        const footer = value.truncated
-          ? `\nShowing ${value.hits.length} of ${value.total} matches. Narrow the query or raise the limit.`
-          : `\n${value.total} match(es). Activate with tool_activate.`;
-        const notice = value.notice === undefined ? "" : `\nNote: ${value.notice}`;
-        return [{ type: "text", text: `${lines.join("\n")}${footer}${notice}` }];
+        const footer = value.nextOffset !== null
+          ? `\nShowing ${value.hits.length} of ${value.total} (from offset ${value.offset}). Next page: offset ${value.nextOffset}.`
+          : `\n${value.hits.length} of ${value.total} tool(s) shown (from offset ${value.offset}). Activate only the tools you need for this task.`;
+        return [{ type: "text", text: `${lines.join("\n")}${footer}` }];
       },
     },
     async execute(args) {
       shadows.sync(ctx);
-      const live = liveTools();
-
-      if (args.reindex === true) {
-        const requested = Array.isArray(args.names) ? args.names.map(String) : [];
-        if (requested.length > 0) {
-          for (const name of requested) {
-            const definition = scopeView().visible.get(name);
-            if (definition === undefined) continue;
-            store?.remove([name]);
-          }
-          store?.save();
+      // 目录直出：每次执行都从实时注册全集取全量（新增/注销工具即时反映），
+      // 按名称稳定排序；协调器只同步装饰已有条目，不决定工具存在。全程不 await 模型。
+      const live = shadows.catalogTools();
+      const entries = [...live.entries()]
+        .map(([entryName, description]) => ({
+          name: entryName,
+          description: oneLineSummary(description),
+        }))
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      // 先归一化并分类 query：英文与空查询绝不触碰协调器返回值里的 cn* 字段。
+      const query = typeof args.query === "string" ? args.query : "";
+      const isChineseQuery = query.trim().length > 0 && CJK_QUERY.test(query);
+      const resolved = resolveMetadata(entries);
+      // 只有 CJK 分支附加/消费 cnSummary / cnKeywords；其余查询与空查询沿用实时
+      // 条目。协调器仍被同步调用以保留后台生成，但不 await 模型或缓存写盘。
+      // 装饰项的 name / cn* / 数组索引可能是抛错的 getter；整个循环纳入保护，
+      // 任一异常都回退到纯实时条目，绝不让中文 tool_search reject。
+      let searchable = entries;
+      if (isChineseQuery) {
+        try {
+          searchable = entries.map((entry, index) => {
+            const decorated = resolved[index];
+            return decorated && typeof decorated === "object" && decorated.name === entry.name
+              ? { ...entry, cnSummary: decorated.cnSummary, cnKeywords: decorated.cnKeywords }
+              : entry;
+          });
+        } catch (error) {
+          ctx.logger?.warn?.(`dsh-tool-registry: 中文元数据装饰失败，已降级为实时本地检索：${error?.message ?? String(error)}`);
+          searchable = entries;
         }
-        await ensureIndexed(requested.length === 0);
-      } else {
-        await ensureIndexed(false);
       }
-
-      const entries = buildEntries(live);
-      const limit = Number.isInteger(args.limit) && args.limit > 0 ? args.limit : config.defaultLimit;
-      const result = searchEntries(entries, args.query, limit);
-      const notice = translateError
-        ?? (entries.length < live.size ? `${live.size - entries.length} 个工具尚未建立检索索引` : undefined);
+      const matched = query.trim().length === 0 ? entries : matchEntries(searchable, query);
+      const page = normalizePageArgs(args);
+      const result = paginate(matched, page);
       return {
-        hits: result.hits.map((hit) => ({
-          name: hit.name,
-          description: String(hit.cnSummary ?? "").slice(0, config.summaryLength)
-            || String(hit.enDesc ?? "").slice(0, config.summaryLength),
-          activated: activated.has(hit.name),
+        hits: result.page.map((entry) => ({
+          name: entry.name,
+          description: entry.description,
+          activated: activated.has(entry.name),
         })),
-        total: result.total,
-        truncated: result.truncated,
-        indexed: entries.length,
-        ...(notice === undefined ? {} : { notice }),
+        total: matched.length,
+        offset: page.offset,
+        // 简报契约：nextOffset 显式为「下一页偏移或 null」，末页/空命中也必须带键。
+        nextOffset: result.nextOffset,
       };
     },
     presentCall(args) {
@@ -364,7 +338,10 @@ export function installOnAgent(ctx, config, options = {}) {
     name: "tool_activate",
     description:
       "Enable catalog tools so their schemas become callable. Takes effect on your next model step: "
-      + "the tool appears in the tool list only after this call completes.",
+      + "the tool appears in the tool list only after this call completes. "
+      + "Activate only the smallest set of tools you are about to call for the current task; "
+      + "do not batch-activate or activate speculatively for later use. "
+      + "If bash is sufficient, activate only bash.",
     parameters: {
       names: {
         type: "array",
@@ -393,7 +370,10 @@ export function installOnAgent(ctx, config, options = {}) {
       },
     },
     async execute(args) {
-      shadows.sync(ctx);
+      // 先按当前目录判定合法名字，再改状态，**最后**刷新准入。
+      // 归因注意：DSH 的 `tools.resolve()` 每步都会重算 view 并重新求值准入，
+      // 「激活不生效」从来不是 resolve 的问题；旧实现的缺陷在 **sync 时机**——
+      // 现在状态改动后立即 sync，掩蔽集与 `activated` 同步。
       const known = new Set(shadows.managedNames());
       const enabled = [];
       const unknown = [];
@@ -406,6 +386,7 @@ export function installOnAgent(ctx, config, options = {}) {
         activated.add(name);
         enabled.push(name);
       }
+      shadows.sync(ctx);
       return { activated: enabled, unknown };
     },
     presentCall(args) {
@@ -413,55 +394,280 @@ export function installOnAgent(ctx, config, options = {}) {
     },
   });
 
+  // 先把所有会失败的注册做完，成功后才进入 executor 安装。
+  // 这样目录工具名被占用之类的失败不会留下半残状态。
   tools.register(searchTool);
   tools.register(activateTool);
+  // 恢复的名字已在准入 sync 时生效（activated 在网关构造时就已并入历史用过的
+  // 受管工具名），这里的 sync 是安装点的刷新：把掩蔽集对齐当前激活状态。
   shadows.sync(ctx);
 
+  // executor 安装（effect 工厂在 apply 同步栈立即执行）：放在两个 register
+  // 与首次 sync 之后，实际顺序与上面的「顺序很关键」注释及 README 一致——
+  // 注册失败时根本走不到这里，executor 槽位不被占用。
+  ctx.effect(
+    () => installExecutor({
+      tools,
+      logger: ctx.logger,
+      scope: options.agent,
+      createDelegate: () => {
+        const delegate = new NativeToolExecutor(ctx);
+        return {
+          describe: (visible) => delegate.describe(visible),
+          execute: (input) => delegate.execute(input),
+        };
+      },
+    }),
+    "tool-registry: 工具执行委托",
+  );
+
   return () => {
-    store?.save();
     shadows.dispose();
   };
 }
 
 /**
+ * 进程内每个 Agent 的网关记录。
+ *
+ * 为什么放在模块级 WeakMap 而不是 `apply` 闭包里：同一个 root 可能同时挂着
+ * 多个插件实例（重复加载不是不可能的），而网关装在 **agent scope** 上，
+ * 一个 scope 只能有一个 tool executor（`tools.setExecutor()` 第二次会抛
+ * `Only one tool executor may be registered in each scope`）。只听各实例自己的
+ * 闭包，会让第二个实例对同一 Agent 再装一遍，把整条安装链炸掉。
+ * WeakMap 以 Agent 本身为键，天然按 Agent 去重，也不阻止 Agent 回收。
+ *
+ * `owners` 是共享该网关的实例标记：谁先卸载都只交还自己那一份，
+ * 最后一个所有者离开时才真正释放 fiber —— 否则两个实例共存时，
+ * 先卸载的那个会把另一个仍在用的网关拆掉。
+ *
+ * @type {WeakMap<object, {owners: Set<object>, fiber: unknown, promise: Promise<void>}>}
+ */
+const gateways = new WeakMap();
+
+/**
  * 插件入口。
+ *
+ * 生命周期契约（对应 dsh-agent 的真实时序）：
+ * - `agent/created` 是 `ctx.serial(carrier, "agent/created", …)` 派发的，监听器
+ *   的返回值会被 **await**（`dsh-agent/lib/index.js:703-711`），所以这里返回安装
+ *   Promise：首轮开始前网关一定装好；
+ * - 反之，监听器抛错会让 `agents.register()`/`resume()` 失败。安装失败必须在这里
+ *   完全吞掉并记 warning —— 工具目录装不上也不能让会话起不来；
+ * - `apply()` 之前就已存在的 Agent 不会再有 `agent/created`，必须遍历
+ *   `ctx.agents.list()` 补装，否则 HMR 重载后老会话永远失去网关；
+ * - 网关 fiber 建在 agent scope 下，**不是** root fiber 的子节点，root 卸载不会
+ *   连带回收，所以 root 必须自己持有映射并在卸载时释放。
+ *
  * @param {object} ctx - cordis 插件上下文（root）。
  * @param {unknown} config - 配置（字段级 volatile 引用或普通对象）。
- * @returns {void}
+ * @returns {void|Promise<void>} 有已存在 Agent 时返回补装完成的 Promise。
  */
 export function apply(ctx, config) {
   const settings = readConfig(config);
   if (!settings.enabled) return;
+  // 仅启用且 autoMetadata 开启时构造本实例的缓存与协调器。false 时连
+  // dshHomePath() 都不调用，因此也没有缓存读写与 LLM 后台任务。
+  const metadataRuntime = settings.autoMetadata ? createMetadataRuntime(ctx) : undefined;
+  const metadataCoordinator = metadataRuntime?.coordinator;
 
-  // 每个 Agent 各自挂一份网关：影子代理必须建在 agent scope，
-  // 否则与 root 的同名注册冲突（`tool "X" is already registered`）。
-  ctx.on("agent/created", ({ agent, source }) => {
-    const scopeCtx = agent.ctx;
-    const fiber = scopeCtx.plugin({
-      name: "tool-registry-gateway",
-      inject: ["tools", "systemPrompt"],
-      apply(gatewayCtx) {
-        const dispose = installOnAgent(gatewayCtx, settings, {
-          dshHome: dshHomePath(),
-          agent,
-        });
-        gatewayCtx.effect(() => dispose, "tool-registry: 按需加载网关");
-      },
+  /** 本实例装过网关的 Agent；WeakMap 不可遍历，卸载要靠它。 */
+  const installed = new Set();
+  /** 本实例的身份标记，用于区分同一 Agent 上别的实例装的网关。 */
+  const owner = {};
+  /**
+   * 本实例是否已卸载（HMR 卸载后置 true）。
+   *
+   * 关键：`ctx.serial` 在开始 await 前就**快照**了监听器列表
+   * （`cordis/lib/index.js:873-880`）。若本插件的 `agent/created` 排在某个慢
+   * 监听器之后，root 卸载会先跑完清理，本监听器此后仍会被调用。此时若照常安装，
+   * 会留下一个无人持有的 gateway fiber（目录工具与 executor 槽位永不回收），
+   * 并让新模块实例装不上。所以在 `attach()` 入口用这个标记短路。
+   */
+  let closed = false;
+
+  /**
+   * 记录安装/清理失败。**只在内部记日志**，绝不向外抛。
+   * @param {string} id - Agent id。
+   * @param {string} source - 触发来源。
+   * @param {unknown} error - 失败原因。
+   * @returns {void}
+   */
+  function warnInstall(id, source, error) {
+    ctx.logger?.warn?.(
+      `dsh-tool-registry: Agent ${id} 网关安装失败（source=${source}），本次跳过：${error?.message ?? String(error)}`,
+    );
+  }
+
+  /**
+   * 释放一个网关记录。
+   *
+   * 卸载期 scope 可能已经销毁，`fiber.dispose()` 会失败；清理阶段的异常
+   * 只记日志，不能反过来打断 root 卸载。
+   * @param {{fiber: unknown}} entry - 网关记录。
+   * @param {string} id - Agent id（日志用）。
+   * @returns {Promise<void>} 释放完成。
+   */
+  function release(entry, id) {
+    if (entry.fiber === undefined) return Promise.resolve();
+    try {
+      return Promise.resolve(entry.fiber.dispose()).catch((error) => {
+        ctx.logger?.warn?.(`dsh-tool-registry: Agent ${id} 网关清理失败：${error?.message ?? String(error)}`);
+      });
+    } catch (error) {
+      ctx.logger?.warn?.(`dsh-tool-registry: Agent ${id} 网关清理失败：${error?.message ?? String(error)}`);
+      return Promise.resolve();
+    }
+  }
+
+  /**
+   * 把某个 Agent 的网关记录标记为「正在释放」并真正释放它。
+   *
+   * 释放是异步的（`fiber.dispose()` 返回 Promise），而 `agent/disposed` 是同步
+   * emit。**记录不能在 emit 时立刻删**：同一 Agent 对象可能在释放完成前就被
+   * 重新 enter + announce，那时会读到空记录、装第二份，撞上尚未释放的 executor
+   * 槽位（`Only one tool executor may be registered in each scope`），之后
+   * 该 Agent 就永久没有网关。
+   *
+   * 因此这里把删除也推迟到释放完成之后；窗口内的 `attach()` 从 `releasing`
+   * 拿到同一个 Promise，等它结束再重新安装。
+   * @param {object} agent - Agent 实例。
+   * @param {{owners: Set<object>, fiber: unknown, promise: Promise<void>}} entry - 网关记录。
+   * @returns {Promise<void>} 释放完成。
+   */
+  function retire(agent, entry) {
+    const id = agent?.id ?? "<unknown>";
+    // 记录保持「releasing」状态：`attach()` 见到它就复用这里的 Promise。
+    const done = entry.promise.then(() => release(entry, id));
+    entry.releasing = done.then(() => {
+      if (gateways.get(agent) === entry) gateways.delete(agent);
     });
-    void fiber;
+    return entry.releasing;
+  }
+
+  /**
+   * 给一个 Agent 装网关；同一个 Agent 只装一次。
+   *
+   * 去重是**同步**登记的：先占位再 await，所以 `agent/created` 与
+   * `ctx.agents.list()` 补装撞在一起时，后来者拿到的是同一个安装 Promise，
+   * 不会出现「监听器装了、补装又装一遍」的双份 executor / 双份目录工具。
+   *
+   * @param {object} agent - Agent 实例。
+   * @param {string} source - 触发来源（`agent/created` 的 source 或 `startup`）。
+   * @returns {Promise<void>} 安装结束（成功或已记录失败）即 resolve，永不 reject。
+   */
+  function attach(agent, source) {
+    const id = agent?.id ?? "<unknown>";
+    // root 已卸载：`ctx.serial` 快照下来的监听器可能迟到，这里必须短路，
+    // 否则会留下无人回收的网关并让新实例装不上。
+    if (closed) return Promise.resolve();
+    if (agent === undefined || agent === null || agent.ctx === undefined) {
+      warnInstall(id, source, new Error("Agent 没有可用的 scope（agent.ctx）"));
+      return Promise.resolve();
+    }
+    const existing = gateways.get(agent);
+    if (existing !== undefined) {
+      if (existing.releasing !== undefined) {
+        // 旧网关正在释放（agent/disposed 的同一同步栈里被重新发布）：
+        // 等它释放完再装，否则会撞上还没腾出来的 executor 槽位。
+        return existing.releasing.then(() => attach(agent, source));
+      }
+      // 已有网关（可能是另一个实例装的）：登记共享所有权即可，绝不重复安装。
+      existing.owners.add(owner);
+      installed.add(agent);
+      return existing.promise;
+    }
+
+    const entry = { owners: new Set([owner]), fiber: undefined, promise: Promise.resolve(), releasing: undefined };
+    try {
+      entry.fiber = agent.ctx.plugin({
+        name: "tool-registry-gateway",
+        inject: ["tools", "systemPrompt"],
+        apply(gatewayCtx) {
+          const dispose = installOnAgent(gatewayCtx, settings, { agent, metadataCoordinator });
+          gatewayCtx.effect(() => dispose, "tool-registry: 按需加载网关");
+        },
+      });
+    } catch (error) {
+      // scope 已销毁（`cannot create effect on inactive context`）等同步失败。
+      warnInstall(id, source, error);
+      return Promise.resolve();
+    }
+
+    installed.add(agent);
+    entry.promise = Promise.resolve(entry.fiber).then(
+      () => {},
+      (error) => {
+        // 安装失败：撤掉记录，让后续创建事件/重载能重新尝试；同时释放
+        // 失败 fiber 占的 runtime 槽位（副作用已由 cordis 自行回收）。
+        if (gateways.get(agent) === entry) gateways.delete(agent);
+        installed.delete(agent);
+        warnInstall(id, source, error);
+        return release(entry, id);
+      },
+    );
+    gateways.set(agent, entry);
+    return entry.promise;
+  }
+
+  // `agent/created` 是 serial 且被 await 的：返回 Promise 让首轮等安装完成。
+  ctx.on("agent/created", ({ agent, source } = {}) => attach(agent, source ?? "created"));
+
+  // Agent 销毁：撤网关。记录删除推迟到释放完成（见 `retire`），
+  // 这样同一 Agent 在该窗口内被重新发布时不会装第二份。
+  ctx.on("agent/disposed", ({ agent } = {}) => {
+    try {
+      const entry = gateways.get(agent);
+      if (entry === undefined || !entry.owners.has(owner)) return;
+      installed.delete(agent);
+      retire(agent, entry).catch((error) => {
+        ctx.logger?.warn?.(`dsh-tool-registry: 处理 agent/disposed 失败：${error?.message ?? String(error)}`);
+      });
+    } catch (error) {
+      ctx.logger?.warn?.(`dsh-tool-registry: 处理 agent/disposed 失败：${error?.message ?? String(error)}`);
+    }
   });
+
+  // root 卸载：网关 fiber 不是 root fiber 的子节点，必须显式释放，
+  // 否则目录工具与 executor 槽位会残留，重载时直接撞 "Only one tool executor"。
+  // 只交还本实例的所有权：另一个仍存活的实例还在用同一个网关时不能拆它。
+  ctx.effect(() => () => {
+    // 先关闸：`ctx.serial` 已经快照的监听器此后即使被调用也装不上。
+    closed = true;
+    // 同步取消在途模型批次并失效旧代次：后续迟到结果不得写本实例的 store，
+    // 也不得启动新任务。协调器 dispose 失败只记日志，不打断网关清理。
+    if (metadataCoordinator !== undefined) {
+      try {
+        metadataCoordinator.dispose();
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-tool-registry: 自动中文元数据清理失败：${error?.message ?? String(error)}`);
+      }
+    }
+    const releasing = [];
+    for (const agent of [...installed]) {
+      installed.delete(agent);
+      const entry = gateways.get(agent);
+      if (entry === undefined) continue;
+      entry.owners.delete(owner);
+      if (entry.owners.size > 0) continue;
+      releasing.push(retire(agent, entry));
+    }
+    return Promise.all(releasing).then(() => undefined);
+  }, "tool-registry: 网关映射");
+
+  // 补装：apply 之前就已存在的 Agent 不会再收到 `agent/created`。
+  const existing = typeof ctx.agents?.list === "function" ? ctx.agents.list() : [];
+  if (existing.length === 0) return;
+  return Promise.all(existing.map((agent) => attach(agent, "startup"))).then(() => undefined);
 }
 
-export { readConfig, normalizeConfig } from "./lib/catalog.js";
-export { CatalogStore, fingerprint } from "./lib/catalog-store.js";
-export { searchEntries, scoreEntry, tokenize, isEmptyQuery, nameParts, STOP_WORDS } from "./lib/indexer.js";
+export { readConfig } from "./lib/catalog.js";
 export { ShadowRegistry } from "./lib/shadow.js";
 export {
-  TRANSLATE_SYSTEM,
-  buildPrompt,
-  chunkTools,
-  currentRoute,
-  parseTranslation,
-  readText,
-  translateTools,
-} from "./lib/translator.js";
+  DEFAULT_LIMIT,
+  MAX_DESCRIPTION_LENGTH,
+  MAX_LIMIT,
+  matchEntries,
+  normalizePageArgs,
+  oneLineSummary,
+  paginate,
+} from "./lib/tool-catalog.js";

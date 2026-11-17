@@ -1,0 +1,369 @@
+{
+  "meta": {
+    "version": 1,
+    "created": "2026-11-14",
+    "purpose": "英文自然语言检索的**召回率**基准：衡量 matchEntries / tool_search 对英文口语查询能否召回预期工具。与 search-english-invariance（性质回归）互补——后者只证明中文词表不污染英文，不度量召回。",
+    "expectedRule": "expected 任一出现在命中集即算召回（与中文 40 条 / holdout 47 条同口径）；Top1/Top3 作为排序质量观察值。",
+    "toolSet": "tests/fixtures/catalog-toolset.json（44 条真实内置工具，与生产内置工具面双向一致）",
+    "authoringRule": "按用户真实会打出来的英文说法写，不迁就工具描述用词；不复制描述原句（否则是自证）。",
+    "groups": {
+      "keyword": "关键词式（1-3 个词），最接近描述用词",
+      "natural": "完整口语问句/祈使句，用户最可能的真实输入",
+      "synonym": "用同义词而非描述里的词（如 cat/open 代替 read）",
+      "wordorder": "同一批词换顺序或加冠词/介词"
+    },
+    "caveat": "本 fixture 的 50 条**参与过实现调参**（英文别名表与排序参数据此收敛）。因此 50/50 是「已知样例覆盖度」，不是未知英文查询泛化率；泛化需由独立 reviewer 用新写法另行验证。"
+  },
+  "queries": [
+    {
+      "query": "read file",
+      "expected": [
+        "read"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "read a text file",
+      "expected": [
+        "read"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "line-numbered content",
+      "expected": [
+        "read"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "write file",
+      "expected": [
+        "write"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "create a text file",
+      "expected": [
+        "write"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "replace literal text",
+      "expected": [
+        "edit"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "bash command",
+      "expected": [
+        "bash"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "glob pattern",
+      "expected": [
+        "glob"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "ripgrep regular expression",
+      "expected": [
+        "grep"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "search the web",
+      "expected": [
+        "web_search"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "fetch a URL",
+      "expected": [
+        "web_fetch"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "background jobs status",
+      "expected": [
+        "job_list"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "task list in progress",
+      "expected": [
+        "todo_write"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "delegate to a subagent",
+      "expected": [
+        "subagent"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "workflow script orchestrates subagents",
+      "expected": [
+        "workflow"
+      ],
+      "group": "keyword"
+    },
+    {
+      "query": "show me what is inside this file",
+      "expected": [
+        "read"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "can you open that config file for me",
+      "expected": [
+        "read"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "I need to see the contents of a file",
+      "expected": [
+        "read"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "please write this text into a new file",
+      "expected": [
+        "write"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "save the output to disk",
+      "expected": [
+        "write"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "change that line in the file",
+      "expected": [
+        "edit"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "run this command in the terminal",
+      "expected": [
+        "bash"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "find all the test files in this project",
+      "expected": [
+        "glob"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "look for the function name across the codebase",
+      "expected": [
+        "grep"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "search the internet for the latest news",
+      "expected": [
+        "web_search"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "download the page at this link",
+      "expected": [
+        "web_fetch"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "what background tasks are still running",
+      "expected": [
+        "job_list"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "get me the output of that background job",
+      "expected": [
+        "job_output"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "keep track of the steps I need to do",
+      "expected": [
+        "todo_write"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "hand this off to another agent",
+      "expected": [
+        "subagent"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "run many agents in parallel with a script",
+      "expected": [
+        "workflow"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "which directory am I in right now",
+      "expected": [
+        "working_directory"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "load the instructions for a skill",
+      "expected": [
+        "skill"
+      ],
+      "group": "natural"
+    },
+    {
+      "query": "cat a file",
+      "expected": [
+        "read"
+      ],
+      "group": "synonym"
+    },
+    {
+      "query": "view file",
+      "expected": [
+        "read"
+      ],
+      "group": "synonym"
+    },
+    {
+      "query": "dump contents to a file",
+      "expected": [
+        "write"
+      ],
+      "group": "synonym"
+    },
+    {
+      "query": "shell command execution",
+      "expected": [
+        "bash"
+      ],
+      "group": "synonym"
+    },
+    {
+      "query": "list files by pattern",
+      "expected": [
+        "glob"
+      ],
+      "group": "synonym"
+    },
+    {
+      "query": "grep for a string",
+      "expected": [
+        "grep"
+      ],
+      "group": "synonym"
+    },
+    {
+      "query": "google it online",
+      "expected": [
+        "web_search"
+      ],
+      "group": "synonym"
+    },
+    {
+      "query": "spawn a helper agent",
+      "expected": [
+        "subagent"
+      ],
+      "group": "synonym"
+    },
+    {
+      "query": "to-do tracking",
+      "expected": [
+        "todo_write"
+      ],
+      "group": "synonym"
+    },
+    {
+      "query": "jobs list",
+      "expected": [
+        "job_list"
+      ],
+      "group": "synonym"
+    },
+    {
+      "query": "file read",
+      "expected": [
+        "read"
+      ],
+      "group": "wordorder"
+    },
+    {
+      "query": "text file reading",
+      "expected": [
+        "read"
+      ],
+      "group": "wordorder"
+    },
+    {
+      "query": "new file create",
+      "expected": [
+        "write"
+      ],
+      "group": "wordorder"
+    },
+    {
+      "query": "command run in shell",
+      "expected": [
+        "bash"
+      ],
+      "group": "wordorder"
+    },
+    {
+      "query": "files find by glob",
+      "expected": [
+        "glob"
+      ],
+      "group": "wordorder"
+    },
+    {
+      "query": "contents search with regex",
+      "expected": [
+        "grep"
+      ],
+      "group": "wordorder"
+    },
+    {
+      "query": "web search current information",
+      "expected": [
+        "web_search"
+      ],
+      "group": "wordorder"
+    }
+  ]
+}

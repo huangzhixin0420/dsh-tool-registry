@@ -1,90 +1,54 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import os from "node:os";
-import fs from "node:fs";
-import path from "node:path";
 
 import {
   readConfig,
-  normalizeConfig,
   isVolatileRef,
-  DEFAULT_LIMIT,
-  DEFAULT_SUMMARY_LENGTH,
-  MAX_LIMIT,
 } from "../lib/catalog.js";
 import {
-  tokenize,
-  isEmptyQuery,
-  nameParts,
-  scoreEntry,
-  searchEntries,
-  STOP_WORDS,
-} from "../lib/indexer.js";
-import { CatalogStore, fingerprint, CACHE_VERSION } from "../lib/catalog-store.js";
-import {
-  buildPrompt,
-  chunkTools,
-  currentRoute,
-  parseTranslation,
-  MAX_BATCH,
-} from "../lib/translator.js";
+  DEFAULT_LIMIT,
+  MAX_DESCRIPTION_LENGTH,
+  MAX_LIMIT,
+  matchEntries,
+  normalizePageArgs,
+  oneLineSummary,
+  paginate,
+} from "../lib/tool-catalog.js";
 
 // ============================================================
 // 配置解包
 // ============================================================
 
-test("readConfig 解包字段级 volatile 引用", () => {
-  const config = {
-    enabled: { get: () => true },
-    summaryLength: { get: () => 80 },
-    defaultLimit: { get: () => 5 },
-    autoTranslate: { get: () => false },
-  };
-  assert.deepEqual(readConfig(config), {
-    enabled: true,
-    summaryLength: 80,
-    defaultLimit: 5,
-    autoTranslate: false,
-  });
+test("readConfig 解包字段级 volatile 引用（缺省开启自动中文元数据）", () => {
+  const config = { enabled: { get: () => true } };
+  assert.deepEqual(readConfig(config), { enabled: true, autoMetadata: true });
 });
 
 test("readConfig 解包整份 Config 的顶层 volatile", () => {
-  const config = {
-    get: () => ({ enabled: true, summaryLength: 60, defaultLimit: 3, autoTranslate: true }),
-  };
-  assert.deepEqual(readConfig(config), {
-    enabled: true,
-    summaryLength: 60,
-    defaultLimit: 3,
-    autoTranslate: true,
-  });
+  const config = { get: () => ({ enabled: true }) };
+  assert.deepEqual(readConfig(config), { enabled: true, autoMetadata: true });
 });
 
 test("readConfig 对普通对象与空值都给出默认值", () => {
-  assert.deepEqual(readConfig(undefined), {
-    enabled: false,
-    summaryLength: DEFAULT_SUMMARY_LENGTH,
-    defaultLimit: DEFAULT_LIMIT,
-    autoTranslate: true,
-  });
-  assert.deepEqual(readConfig({ enabled: true }), {
-    enabled: true,
-    summaryLength: DEFAULT_SUMMARY_LENGTH,
-    defaultLimit: DEFAULT_LIMIT,
-    autoTranslate: true,
-  });
+  assert.deepEqual(readConfig(undefined), { enabled: false, autoMetadata: true });
+  assert.deepEqual(readConfig(null), { enabled: false, autoMetadata: true });
+  assert.deepEqual(readConfig({ enabled: true }), { enabled: true, autoMetadata: true });
+  assert.deepEqual(readConfig({ enabled: false }), { enabled: false, autoMetadata: true });
+  assert.deepEqual(readConfig({ enabled: "yes" }), { enabled: false, autoMetadata: true });
 });
 
-test("normalizeConfig 夹紧越界的数值", () => {
-  const result = normalizeConfig({ summaryLength: 9999, defaultLimit: 9999 });
-  assert.equal(result.summaryLength, 500);
-  assert.equal(result.defaultLimit, MAX_LIMIT);
+test("readConfig 保留显式关闭 autoMetadata，非法值回落 true", () => {
+  assert.deepEqual(readConfig({ enabled: true, autoMetadata: false }), { enabled: true, autoMetadata: false });
+  assert.deepEqual(readConfig({ enabled: false, autoMetadata: false }), { enabled: false, autoMetadata: false });
+  assert.deepEqual(readConfig({ enabled: true, autoMetadata: "false" }), { enabled: true, autoMetadata: true });
+  assert.deepEqual(readConfig({ enabled: { get: () => true }, autoMetadata: { get: () => false } }), { enabled: true, autoMetadata: false });
+  assert.deepEqual(readConfig({ get: () => ({ enabled: true, autoMetadata: false }) }), { enabled: true, autoMetadata: false });
 });
 
-test("normalizeConfig 把非法数值退回默认", () => {
-  const result = normalizeConfig({ summaryLength: 0, defaultLimit: -3 });
-  assert.equal(result.summaryLength, DEFAULT_SUMMARY_LENGTH);
-  assert.equal(result.defaultLimit, DEFAULT_LIMIT);
+test("readConfig 忽略已删除的配置字段", () => {
+  // autoTranslate / summaryLength / defaultLimit 已随翻译链删除：
+  // readConfig 的输出必须只含 enabled 与 autoMetadata。
+  assert.deepEqual(Object.keys(readConfig({ enabled: true, autoTranslate: false, summaryLength: 80, defaultLimit: 5 })), ["enabled", "autoMetadata"]);
 });
 
 test("isVolatileRef 只认带 get() 的对象", () => {
@@ -95,353 +59,239 @@ test("isVolatileRef 只认带 get() 的对象", () => {
 });
 
 // ============================================================
-// 分词
+// 分页参数
 // ============================================================
 
-test("tokenize 切英文词与下划线", () => {
-  const tokens = tokenize("read_file Write-File");
-  assert.ok(tokens.includes("read_file"));
-  assert.ok(tokens.includes("write"));
-  assert.ok(tokens.includes("file"));
+test("normalizePageArgs 默认 offset=0 limit=30", () => {
+  assert.deepEqual(normalizePageArgs({}), { offset: 0, limit: 30 });
+  assert.deepEqual(normalizePageArgs(), { offset: 0, limit: 30 });
+  assert.deepEqual(normalizePageArgs(undefined), { offset: 0, limit: 30 });
+  assert.equal(DEFAULT_LIMIT, 30);
+  assert.equal(MAX_LIMIT, 50);
 });
 
-test("tokenize 切中文单字与相邻二元组", () => {
-  const tokens = tokenize("读取文件");
-  assert.ok(tokens.includes("读"));
-  assert.ok(tokens.includes("读取"));
-  assert.ok(tokens.includes("文件"));
-  assert.ok(tokens.includes("取文"));
+test("normalizePageArgs 只接受整数 limit 并夹紧到 1–50", () => {
+  assert.deepEqual(normalizePageArgs({ limit: 10 }), { offset: 0, limit: 10 });
+  assert.deepEqual(normalizePageArgs({ limit: 0 }), { offset: 0, limit: 1 });
+  assert.deepEqual(normalizePageArgs({ limit: -5 }), { offset: 0, limit: 1 });
+  assert.deepEqual(normalizePageArgs({ limit: 999 }), { offset: 0, limit: 50 });
+  assert.deepEqual(normalizePageArgs({ limit: 1.5 }), { offset: 0, limit: 30 }, "小数退回默认");
+  assert.deepEqual(normalizePageArgs({ limit: "10" }), { offset: 0, limit: 30 }, "字符串退回默认");
+  assert.deepEqual(normalizePageArgs({ limit: null }), { offset: 0, limit: 30 }, "null 退回默认");
+  assert.deepEqual(normalizePageArgs({ limit: NaN }), { offset: 0, limit: 30 }, "NaN 退回默认");
+  assert.deepEqual(normalizePageArgs({ limit: Number.POSITIVE_INFINITY }), { offset: 0, limit: 30 }, "Infinity 退回默认");
 });
 
-test("tokenize 对空值安全", () => {
-  assert.deepEqual(tokenize(undefined), []);
-  assert.deepEqual(tokenize(""), []);
-});
-
-test("isEmptyQuery 识别全停用词与空查询", () => {
-  assert.equal(isEmptyQuery(tokenize("")), true);
-  assert.equal(isEmptyQuery(tokenize("的 了 和")), true);
-  assert.equal(isEmptyQuery(tokenize("读文件")), false);
-});
-
-test("nameParts 按非字母数字切工具名", () => {
-  assert.deepEqual(nameParts("mcp__weibo__weibo_post_status"), ["mcp", "weibo", "weibo", "post", "status"]);
-  assert.deepEqual(nameParts("read"), ["read"]);
-});
-
-test("STOP_WORDS 同时含中英停用词", () => {
-  assert.ok(STOP_WORDS.has("的"));
-  assert.ok(STOP_WORDS.has("the"));
+test("normalizePageArgs offset 为非负整数，非法退回 0", () => {
+  assert.deepEqual(normalizePageArgs({ offset: 30 }), { offset: 30, limit: 30 });
+  assert.deepEqual(normalizePageArgs({ offset: 0 }), { offset: 0, limit: 30 });
+  assert.deepEqual(normalizePageArgs({ offset: -5 }), { offset: 0, limit: 30 }, "负数退回 0");
+  assert.deepEqual(normalizePageArgs({ offset: 2.5 }), { offset: 0, limit: 30 }, "小数退回 0");
+  assert.deepEqual(normalizePageArgs({ offset: "3" }), { offset: 0, limit: 30 }, "字符串退回 0");
+  assert.deepEqual(normalizePageArgs({ offset: null }), { offset: 0, limit: 30 }, "null 退回 0");
 });
 
 // ============================================================
-// 打分与检索
+// 单行摘要
 // ============================================================
 
-/** 构造一条目录条目。 */
-const entry = (overrides) => ({
-  name: "read",
-  enDesc: "Read a UTF-8 text file and return its contents with line numbers.",
-  cnSummary: "读取 UTF-8 文本文件，返回带行号的内容",
-  cnKeywords: ["读取", "读文件", "查看文件"],
-  enKeywords: ["read file", "read text", "open file"],
-  ...overrides,
+test("oneLineSummary 归一换行与空白", () => {
+  assert.equal(oneLineSummary("line1\nline2\r\nline3"), "line1 line2 line3");
+  assert.equal(oneLineSummary("  a   b  "), "a b");
+  assert.equal(oneLineSummary(undefined), "");
+  assert.equal(oneLineSummary(""), "");
+  assert.equal(oneLineSummary(null), "");
 });
 
-test("scoreEntry 名称整段命中权重最高", () => {
-  const tokens = tokenize("read");
-  const exact = scoreEntry(entry({}), tokens, "read");
-  const partial = scoreEntry(entry({ name: "read_image" }), tokens, "read");
-  assert.ok(exact > partial, `整段 ${exact} 应大于部分 ${partial}`);
+test("oneLineSummary 截断到 160 字符", () => {
+  const long = "x".repeat(500);
+  const cut = oneLineSummary(long);
+  assert.equal(cut.length, MAX_DESCRIPTION_LENGTH);
+  assert.equal(MAX_DESCRIPTION_LENGTH, 160);
+  const exact = oneLineSummary("x".repeat(160));
+  assert.equal(exact.length, 160, "恰好 160 不截断");
 });
 
-test("scoreEntry 中文关键词能命中英文描述的工具", () => {
-  const tokens = tokenize("读文件");
-  const score = scoreEntry(entry({}), tokens, "读文件");
-  assert.ok(score > 0, "中文关键词应命中");
+// ============================================================
+// 本地匹配
+// ============================================================
+
+const entries = [
+  { name: "read", description: "Read a UTF-8 text file and return its contents." },
+  { name: "grep", description: "Search file contents with a regular expression." },
+  { name: "mcp__weibo__weibo_post_status", description: "Post a new status to Weibo." },
+];
+
+test("matchEntries 名称子串命中（不区分大小写）", () => {
+  assert.deepEqual(matchEntries(entries, "grep").map((e) => e.name), ["grep"]);
+  assert.deepEqual(matchEntries(entries, "GREP").map((e) => e.name), ["grep"]);
+  assert.deepEqual(matchEntries(entries, "weibo_post").map((e) => e.name), ["mcp__weibo__weibo_post_status"]);
 });
 
-test("scoreEntry 英文词组整体命中加分", () => {
-  const tokens = tokenize("list files");
-  const withPhrase = scoreEntry(entry({ enKeywords: ["find files", "list files"] }), tokens, "list files");
-  const withoutPhrase = scoreEntry(entry({ enKeywords: ["files"] }), tokens, "list files");
-  assert.ok(withPhrase > 0, "词组命中应得分");
-  assert.ok(withPhrase > withoutPhrase, `词组 ${withPhrase} 应大于单词 ${withoutPhrase}`);
+test("matchEntries 英文描述命中", () => {
+  assert.deepEqual(matchEntries(entries, "regular expression").map((e) => e.name), ["grep"]);
+  assert.deepEqual(matchEntries(entries, "UTF-8").map((e) => e.name), ["read"]);
 });
 
-test("scoreEntry 宽松词组：查询实词按顺序出现在同一关键词里即加分", () => {
-  const tokens = tokenize("list files");
-  // "list matching files" 里有 list 在前、files 在后，中间跳过 matching
-  const loose = scoreEntry(entry({ enKeywords: ["list matching files"] }), tokens, "list files");
-  const unrelated = scoreEntry(entry({ enKeywords: ["background tasks"] }), tokens, "list files");
-  assert.ok(loose > unrelated, `宽松词组 ${loose} 应大于无关 ${unrelated}`);
+test("matchEntries 多命中按相关性排序（0.2.2 起不再保持传入顺序）", () => {
+  // 0.2.1 断言的是「保持传入顺序」（`read`, `grep`）。0.2.2 引入确定性相关性
+  // 排序后，`file` 在 grep 描述里是 `Search file contents…`（名称不含），
+  // 而 read 的描述主体就是文件读写，排序键让两者都命中但顺序由分数决定。
+  // 这里断言的是**集合**（不因输入顺序变化）与**确定性**（重复调用一致），
+  // 不再断言与传入顺序相同——那正是本次修复要替换掉的旧行为。
+  const hits = matchEntries(entries, "file").map((e) => e.name).sort();
+  assert.deepEqual(hits, ["grep", "read"]);
+  assert.deepEqual(
+    matchEntries(entries, "file").map((e) => e.name),
+    matchEntries(entries, "file").map((e) => e.name),
+    "同一查询必须可复现",
+  );
+  // 逆序输入必须得到相同结果（排序是全序，不依赖传入顺序）。
+  assert.deepEqual(
+    matchEntries([...entries].reverse(), "file").map((e) => e.name),
+    matchEntries(entries, "file").map((e) => e.name),
+    "命中顺序不得依赖输入顺序",
+  );
 });
 
-test("scoreEntry 宽松词组忽略英文虚词", () => {
-  const withGlue = tokenize("search in files");
-  const withoutGlue = tokenize("search files");
-  const entry1 = entry({ enKeywords: ["search file contents"] });
-  const a = scoreEntry(entry1, withGlue, "search in files");
-  const b = scoreEntry(entry1, withoutGlue, "search files");
-  assert.equal(a, b, "\"in\" 不该影响打分");
+test("matchEntries 无命中返回空数组", () => {
+  assert.deepEqual(matchEntries(entries, "zzz_no_such"), []);
 });
 
-test("scoreEntry 实词被分散覆盖时也加分", () => {
-  const tokens = tokenize("post status");
-  const covered = scoreEntry(entry({ enKeywords: ["publish post", "status text"] }), tokens, "post status");
-  const plain = scoreEntry(entry({ enKeywords: ["unrelated thing"] }), tokens, "post status");
-  assert.ok(covered > plain, `全覆盖 ${covered} 应大于无关 ${plain}`);
+test("matchEntries 空查询返回空数组（调用方负责空查询走浏览分支）", () => {
+  assert.deepEqual(matchEntries(entries, ""), []);
+  assert.deepEqual(matchEntries(entries, "   "), []);
 });
 
-test("searchEntries 中文查询命中正确工具", () => {
-  const entries = [
-    entry({}),
-    entry({
-      name: "grep",
-      enDesc: "Search file contents with a ripgrep regular expression.",
-      cnSummary: "用 ripgrep 正则搜索文件内容",
-      cnKeywords: ["搜索代码", "查找字符串"],
-      enKeywords: ["search files", "grep content"],
-    }),
-    entry({
-      name: "mcp__weibo__weibo_post_status",
-      enDesc: "发布一条微博",
-      cnSummary: "发布一条微博",
-      cnKeywords: ["发微博", "发布微博"],
-      enKeywords: ["post status", "publish post"],
-    }),
+test("matchEntries 自行 trim 查询（调用方不需预先 trim）", () => {
+  // 纯空白查询必须回落为「空查询」语义：返回空数组而不是匹配描述里的空白。
+  assert.deepEqual(matchEntries(entries, "  \t  "), []);
+  // 带前后空白的真实查询必须命中：调用方（index.js 的 tool_search）只判断
+  // `query.trim().length === 0`，trim 本身由 matchEntries 内部完成。
+  assert.deepEqual(matchEntries(entries, " grep ").map((e) => e.name), ["grep"]);
+  assert.deepEqual(matchEntries(entries, "\nUTF-8\n").map((e) => e.name), ["read"]);
+});
+
+// ============================================================
+// 动态中文元数据：只增强 CJK，英文结果逐字不变
+// ============================================================
+
+test("可选 cnKeywords / cnSummary 让动态工具按中文召回，返回原条目引用", () => {
+  const weibo = entries[2];
+  const decorated = entries.map((entry) => (entry.name === weibo.name
+    ? { ...entry, cnSummary: "发布一条微博动态。", cnKeywords: ["发微博", "发布微博"] }
+    : entry));
+  for (const query of ["发微博", "发布微博", "微博", "发布一条微博动态"]) {
+    const hits = matchEntries(decorated, query);
+    assert.deepEqual(hits.map((entry) => entry.name), [weibo.name], `「${query}」应命中微博 MCP`);
+    assert.equal(hits[0], decorated[2], "不得复制或改写返回条目");
+    assert.deepEqual(Object.keys(hits[0]).sort(), ["cnKeywords", "cnSummary", "description", "name"]);
+  }
+  assert.deepEqual(matchEntries(entries, "发微博"), [], "无元数据时仍走旧本地路径");
+});
+
+test("关键词整段/整词优先于摘要子串，旧 CJK 命中不丢失，同分按名称", () => {
+  const sample = [
+    { name: "zz_local", description: "校准仪器" },
+    { name: "mm_summary", description: "Unrelated", cnSummary: "校准仪器说明" },
+    { name: "aa_keyword", description: "Unrelated", cnKeywords: ["校准仪器"] },
   ];
-  const result = searchEntries(entries, "读文件", 10);
-  assert.equal(result.hits[0].name, "read");
-  // 微博发布工具与「读文件」无关，不该被算作命中
-  assert.equal(result.total, 2);
+  assert.deepEqual(
+    matchEntries(sample, "校准仪器").map((entry) => entry.name),
+    ["aa_keyword", "zz_local", "mm_summary"],
+  );
+  assert.deepEqual(
+    matchEntries([...sample].reverse(), "校准仪器").map((entry) => entry.name),
+    ["aa_keyword", "zz_local", "mm_summary"],
+    "排序不得依赖目录输入顺序",
+  );
 });
 
-test("searchEntries 微博查询不被内置工具抢走", () => {
-  const entries = [
-    entry({
-      name: "web_search",
-      enDesc: "Search the web for current information.",
-      cnSummary: "联网搜索当前信息",
-      cnKeywords: ["搜网页", "联网搜索"],
-      enKeywords: ["search web", "web search"],
-    }),
-    entry({
-      name: "mcp__weibo__weibo_search_posts",
-      enDesc: "搜索微博博文",
-      cnSummary: "搜索微博博文",
-      cnKeywords: ["搜微博", "搜索微博"],
-      enKeywords: ["search posts", "search weibo posts"],
-    }),
-  ];
-  const result = searchEntries(entries, "搜索微博", 10);
-  assert.equal(result.hits[0].name, "mcp__weibo__weibo_search_posts");
-});
-
-test("searchEntries 空查询返回全部条目", () => {
-  const entries = [entry({}), entry({ name: "write" }), entry({ name: "grep" })];
-  const result = searchEntries(entries, "", 2);
-  assert.equal(result.hits.length, 2);
-  assert.equal(result.total, 3);
-  assert.equal(result.truncated, true);
-});
-
-test("searchEntries 纯停用词查询等同空查询", () => {
-  const entries = [entry({}), entry({ name: "write" })];
-  const result = searchEntries(entries, "的 了", 10);
-  assert.equal(result.total, 2);
-});
-
-test("searchEntries 无命中时返回空数组", () => {
-  const entries = [entry({})];
-  const result = searchEntries(entries, "完全不存在的词xyz", 10);
-  assert.equal(result.hits.length, 0);
-  assert.equal(result.total, 0);
-  assert.equal(result.truncated, false);
-});
-
-test("searchEntries 超出 limit 时标记 truncated", () => {
-  const entries = [
-    entry({ name: "a" }), entry({ name: "b" }), entry({ name: "c" }),
-  ];
-  const result = searchEntries(entries, "read", 2);
-  assert.equal(result.hits.length, 2);
-  assert.equal(result.truncated, true);
+test("英文查询不读取 cnSummary / cnKeywords，命中集与顺序逐字不变", () => {
+  const trapped = entries.map((entry) => {
+    const copy = { ...entry };
+    for (const key of ["cnSummary", "cnKeywords"]) {
+      Object.defineProperty(copy, key, {
+        enumerable: true,
+        get() { throw new Error(`英文路径读取了 ${key}`); },
+      });
+    }
+    return copy;
+  });
+  for (const query of ["weibo_post", "file", "UTF-8", "regular expression", ""]) {
+    assert.deepEqual(
+      matchEntries(trapped, query).map((entry) => entry.name),
+      matchEntries(entries, query).map((entry) => entry.name),
+      `「${query}」结果必须逐字不变`,
+    );
+  }
 });
 
 // ============================================================
-// 缓存存储与增量比对
+// 单行摘要：160 字符截断不得切开代理对
 // ============================================================
 
-/** 建一个临时目录。 */
-const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "tool-registry-"));
-
-test("CatalogStore 首次读取空缓存", () => {
-  const dir = tempDir();
-  const store = new CatalogStore({ file: path.join(dir, "catalog.json") });
-  assert.equal(store.size, 0);
+test("oneLineSummary 截断不切开代理对（emoji 等多字节字符）", () => {
+  // 159 个 ASCII + 1 个代理对字符（𝄞 U+1D11E）：旧实现在 160 处硬切会把
+  // 代理对切成孤立 lone surrogate（字符串仍长 160，但那个"字符"已损坏，
+  // 序列化到模型上下文是 U+FFFD 或非法 UTF-8）。
+  const text = "a".repeat(159) + "𝄞" + "b".repeat(50);
+  const cut = oneLineSummary(text);
+  assert.ok(cut.length <= MAX_DESCRIPTION_LENGTH + 1, `截断不得超出 ${MAX_DESCRIPTION_LENGTH}+1（代理对成对保留），实际 ${cut.length}`);
+  // 关键断言：截断结果不得含孤立代理对。
+  for (const ch of cut) {
+    const code = ch.codePointAt(0);
+    const isLoneSurrogate = (code >= 0xd800 && code <= 0xdbff) || (code >= 0xdc00 && code <= 0xdfff);
+    assert.equal(isLoneSurrogate, false, `截断结果不得含孤立代理对（U+${code?.toString(16)}）`);
+  }
+  // 代理对完整保留时长度正好停在 161（159 ASCII + 2 个 code unit）。
+  assert.equal([...cut].pop(), "𝄞", "边界上的代理对必须完整保留");
 });
 
-test("CatalogStore 写入后可重新读回", () => {
-  const dir = tempDir();
-  const file = path.join(dir, "catalog.json");
-  const store = new CatalogStore({ file });
-  store.applyTranslations([
-    { name: "read", description: "Read a file", cnSummary: "读文件", cnKeywords: ["读"], enKeywords: ["read file"] },
-  ]);
-  store.save();
-  const reopened = new CatalogStore({ file });
-  assert.equal(reopened.size, 1);
-  assert.equal(reopened.entries.get("read").cnSummary, "读文件");
-  assert.deepEqual(reopened.entries.get("read").enKeywords, ["read file"]);
-});
-
-test("CatalogStore 缓存文件带版本号", () => {
-  const dir = tempDir();
-  const file = path.join(dir, "catalog.json");
-  const store = new CatalogStore({ file });
-  store.applyTranslations([{ name: "read", description: "d", cnSummary: "", cnKeywords: [], enKeywords: [] }]);
-  store.save();
-  const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.equal(parsed.version, CACHE_VERSION);
-});
-
-test("CatalogStore 损坏的缓存文件按空缓存处理", () => {
-  const dir = tempDir();
-  const file = path.join(dir, "catalog.json");
-  fs.writeFileSync(file, "{ not json", "utf8");
-  const store = new CatalogStore({ file });
-  assert.equal(store.size, 0);
-});
-
-test("CatalogStore 版本不符的缓存按空缓存处理", () => {
-  const dir = tempDir();
-  const file = path.join(dir, "catalog.json");
-  fs.writeFileSync(file, JSON.stringify({ version: 999, tools: { read: { fp: "x" } } }), "utf8");
-  const store = new CatalogStore({ file });
-  assert.equal(store.size, 0);
-});
-
-test("diff 检出新增工具", () => {
-  const dir = tempDir();
-  const store = new CatalogStore({ file: path.join(dir, "catalog.json") });
-  const diff = store.diff(new Map([["read", "Read a file"]]));
-  assert.deepEqual(diff.added, ["read"]);
-  assert.deepEqual(diff.removed, []);
-  assert.deepEqual(diff.changed, []);
-});
-
-test("diff 检出退出的工具", () => {
-  const dir = tempDir();
-  const store = new CatalogStore({ file: path.join(dir, "catalog.json") });
-  store.applyTranslations([{ name: "read", description: "Read a file", cnSummary: "", cnKeywords: [], enKeywords: [] }]);
-  const diff = store.diff(new Map());
-  assert.deepEqual(diff.removed, ["read"]);
-  assert.deepEqual(diff.added, []);
-});
-
-test("diff 检出描述变更", () => {
-  const dir = tempDir();
-  const store = new CatalogStore({ file: path.join(dir, "catalog.json") });
-  store.applyTranslations([{ name: "read", description: "Read a file", cnSummary: "", cnKeywords: [], enKeywords: [] }]);
-  const diff = store.diff(new Map([["read", "Read a file (v2)"]]));
-  assert.deepEqual(diff.changed, ["read"]);
-  assert.deepEqual(diff.added, []);
-});
-
-test("diff 在无变化时返回空", () => {
-  const dir = tempDir();
-  const store = new CatalogStore({ file: path.join(dir, "catalog.json") });
-  store.applyTranslations([{ name: "read", description: "Read a file", cnSummary: "", cnKeywords: [], enKeywords: [] }]);
-  const diff = store.diff(new Map([["read", "Read a file"]]));
-  assert.deepEqual(diff.added, []);
-  assert.deepEqual(diff.removed, []);
-  assert.deepEqual(diff.changed, []);
-});
-
-test("remove 清掉已退出的工具", () => {
-  const dir = tempDir();
-  const store = new CatalogStore({ file: path.join(dir, "catalog.json") });
-  store.applyTranslations([
-    { name: "read", description: "d1", cnSummary: "", cnKeywords: [], enKeywords: [] },
-    { name: "write", description: "d2", cnSummary: "", cnKeywords: [], enKeywords: [] },
-  ]);
-  store.remove(["read"]);
-  assert.equal(store.size, 1);
-  assert.equal(store.has("read"), false);
-  assert.equal(store.has("write"), true);
-});
-
-test("fingerprint 对相同描述稳定、对不同描述不同", () => {
-  assert.equal(fingerprint("Read a file"), fingerprint("Read a file"));
-  assert.notEqual(fingerprint("Read a file"), fingerprint("Read a file (v2)"));
+test("oneLineSummary 截断点恰在代理对中间时向后让位", () => {
+  // 160 个 code unit 恰好切在代理对中间：第 160 位是高位代理，第 161 位是
+  // 低位代理。正确行为是把高位代理让出去，结果 ≤161 个 code unit 且无孤立代理。
+  const text = "a".repeat(160) + "😀" + "tail";
+  const cut = oneLineSummary(text);
+  for (const ch of cut) {
+    const code = ch.codePointAt(0);
+    const isLoneSurrogate = (code >= 0xd800 && code <= 0xdbff) || (code >= 0xdc00 && code <= 0xdfff);
+    assert.equal(isLoneSurrogate, false, `截断结果不得含孤立代理对（U+${code?.toString(16)}）`);
+  }
+  assert.ok(cut.length <= MAX_DESCRIPTION_LENGTH + 1, `长度不超 161 个 code unit，实际 ${cut.length}`);
 });
 
 // ============================================================
-// 翻译器
+// 分页切片
 // ============================================================
 
-test("buildPrompt 列出每个工具的名字与描述", () => {
-  const prompt = buildPrompt([{ name: "read", description: "Read a file" }]);
-  assert.ok(prompt.includes("read"));
-  assert.ok(prompt.includes("Read a file"));
+/** 构造 n 个按名称排好序的条目。 */
+const make = (n) => Array.from({ length: n }, (_, i) => ({ name: `tool_${String(i).padStart(2, "0")}`, description: "" }));
+
+test("paginate 切片与 nextOffset", () => {
+  const hits = make(45);
+  const p1 = paginate(hits, { offset: 0, limit: 30 });
+  assert.equal(p1.page.length, 30);
+  assert.equal(p1.nextOffset, 30);
+  const p2 = paginate(hits, { offset: 30, limit: 30 });
+  assert.equal(p2.page.length, 15);
+  assert.equal(p2.nextOffset, null);
+  const over = paginate(hits, { offset: 99, limit: 30 });
+  assert.deepEqual(over.page, []);
+  assert.equal(over.nextOffset, null);
 });
 
-test("parseTranslation 解析标准 JSON 数组", () => {
-  const parsed = parseTranslation(JSON.stringify([
-    { name: "read", cnSummary: "读文件", cnKeywords: ["读取"], enKeywords: ["read file"] },
-  ]));
-  assert.equal(parsed.length, 1);
-  assert.equal(parsed[0].name, "read");
-  assert.deepEqual(parsed[0].cnKeywords, ["读取"]);
+test("paginate 恰好整除时末页 nextOffset 为 null", () => {
+  const hits = make(60);
+  const p1 = paginate(hits, { offset: 0, limit: 30 });
+  assert.equal(p1.nextOffset, 30);
+  const p2 = paginate(hits, { offset: 30, limit: 30 });
+  assert.equal(p2.page.length, 30);
+  assert.equal(p2.nextOffset, null, "offset+limit === length 时不能多给一页空页");
 });
 
-test("parseTranslation 容忍 JSON 前后的其它文字", () => {
-  const parsed = parseTranslation('好的，结果如下：\n[{"name":"read","cnSummary":"x","cnKeywords":[],"enKeywords":[]}]\n以上。');
-  assert.equal(parsed.length, 1);
-});
-
-test("parseTranslation 对非法 JSON 返回空数组", () => {
-  assert.deepEqual(parseTranslation("not json at all"), []);
-  assert.deepEqual(parseTranslation("[{broken"), []);
-  assert.deepEqual(parseTranslation(""), []);
-});
-
-test("parseTranslation 过滤掉没有 name 的条目", () => {
-  const parsed = parseTranslation('[{"cnSummary":"x"},{"name":"read","cnSummary":"y","cnKeywords":[],"enKeywords":[]}]');
-  assert.equal(parsed.length, 1);
-  assert.equal(parsed[0].name, "read");
-});
-
-test("parseTranslation 丢弃非字符串关键词", () => {
-  const parsed = parseTranslation('[{"name":"read","cnSummary":"x","cnKeywords":["a",1,null],"enKeywords":[]}]');
-  assert.deepEqual(parsed[0].cnKeywords, ["a"]);
-});
-
-test("chunkTools 按 MAX_BATCH 切批", () => {
-  const tools = Array.from({ length: 70 }, (_, i) => ({ name: `t${i}`, description: "d" }));
-  const batches = chunkTools(tools);
-  assert.equal(batches.length, 3);
-  assert.equal(batches[0].length, MAX_BATCH);
-  assert.equal(batches[1].length, MAX_BATCH);
-  assert.equal(batches[2].length, 10);
-});
-
-test("chunkTools 对空列表返回空数组", () => {
-  assert.deepEqual(chunkTools([]), []);
-});
-
-test("currentRoute 从 session.requestHeader 取 provider 与 model", () => {
-  const agent = {
-    session: {
-      requestHeader: () => ({ config: { provider: "c2a", model: "deepseek-chat" } }),
-    },
-  };
-  assert.deepEqual(currentRoute(agent), { provider: "c2a", model: "deepseek-chat" });
-});
-
-test("currentRoute 在取不到路由时返回 undefined", () => {
-  assert.equal(currentRoute(undefined), undefined);
-  assert.equal(currentRoute({ session: { requestHeader: () => undefined } }), undefined);
-  assert.equal(currentRoute({ session: { requestHeader: () => ({ config: {} }) } }), undefined);
+test("paginate 空命中集返回空页", () => {
+  const p = paginate([], { offset: 0, limit: 30 });
+  assert.deepEqual(p.page, []);
+  assert.equal(p.nextOffset, null);
 });

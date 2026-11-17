@@ -1,0 +1,354 @@
+{
+  "meta": {
+    "version": 1,
+    "created": "2026-11-14",
+    "purpose": "独立 holdout：检验中文检索对**未参与词表设计**的说法是否泛化，不是自证集。",
+    "origin": "review round 1：审查者独立实测 42 条中文说法得 28/42，并点名若干漏召（写文件、看图、找测试文件、中午提醒、让他停下）。本文件把这批说法固化为 holdout，另补一批同类但措辞不同的说法，共 47 条。",
+    "independence": "词表设计只参考了 catalog-queries.json（40 条基准）与通用中文使用习惯；本文件的查询**没有**逐条进 static-lexicon。为避免「先看 holdout 再补词条」退化成自证，规则是：补词条只允许补**词义单元**（如「图」「磁盘」「停下」），禁止把 holdout 的整句作为词条；tests/static-lexicon.test.js 与 tests/search-holdout.test.js 都会逐条断言词条 ≠ 任何 holdout 查询。",
+    "expectedRule": "expected 任一出现在命中集即计命中（与 40 条基准同口径）；同时记录 Top1/Top3 以便观察排序质量，但**不**作为通过条件。",
+    "toolSet": "tests/fixtures/catalog-toolset.json（与 40 条基准同一目录快照）",
+    "note": "holdout 分数不等于未知查询的泛化率：fix round 1 补词时参考了本文件的失败样例（只补词义单元，未抄整句），所以「补词之后 47/47」是**已知样例覆盖度**，不是泛化上界或下界。同一 44 条快照口径下补词前为 27/47；旧 36 条快照口径下为 25/47（两者不可混写）。",
+    "scoringCaveat": "补词参考过失败样例 → 47/47 不得表述为未知查询泛化率。"
+  },
+  "queries": [
+    {
+      "query": "把结果写到磁盘上的文件里",
+      "expected": [
+        "write"
+      ],
+      "note": "审查点名"
+    },
+    {
+      "query": "看下我发的图",
+      "expected": [
+        "read_image",
+        "inspect_image"
+      ],
+      "note": "审查点名"
+    },
+    {
+      "query": "找出所有测试文件",
+      "expected": [
+        "glob"
+      ],
+      "note": "审查点名"
+    },
+    {
+      "query": "每天中午提醒我吃饭",
+      "expected": [
+        "schedule_create"
+      ],
+      "note": "审查点名（当时已命中）"
+    },
+    {
+      "query": "让他停下来别做了",
+      "expected": [
+        "interrupt_agent"
+      ],
+      "note": "审查点名"
+    },
+    {
+      "query": "把这段话保存成文件",
+      "expected": [
+        "write"
+      ],
+      "note": "写文件的另一种说法"
+    },
+    {
+      "query": "这个目录下有哪些文件",
+      "expected": [
+        "glob",
+        "working_directory"
+      ],
+      "note": "列目录 vs 列文件"
+    },
+    {
+      "query": "文件里搜一下这个词",
+      "expected": [
+        "grep"
+      ],
+      "note": "搜索内容的口语说法"
+    },
+    {
+      "query": "打开那个配置文件看看",
+      "expected": [
+        "read"
+      ],
+      "note": "读文件的口语说法"
+    },
+    {
+      "query": "把这两行代码删掉",
+      "expected": [
+        "edit"
+      ],
+      "note": "编辑的语义说法"
+    },
+    {
+      "query": "执行一下刚才那个命令",
+      "expected": [
+        "bash"
+      ],
+      "note": "执行命令"
+    },
+    {
+      "query": "网上有什么新消息",
+      "expected": [
+        "web_search"
+      ],
+      "note": "搜索的网络说法"
+    },
+    {
+      "query": "把这个链接的内容抓下来",
+      "expected": [
+        "web_fetch"
+      ],
+      "note": "抓网页"
+    },
+    {
+      "query": "后台那个脚本还在跑吗",
+      "expected": [
+        "job_list",
+        "job_output"
+      ],
+      "note": "查后台状态"
+    },
+    {
+      "query": "把那个后台任务杀掉",
+      "expected": [
+        "job_kill"
+      ],
+      "note": "取消后台"
+    },
+    {
+      "query": "帮我把要做的事情记下来",
+      "expected": [
+        "todo_write"
+      ],
+      "note": "待办的口语说法"
+    },
+    {
+      "query": "把这些文件交给你了",
+      "expected": [
+        "present"
+      ],
+      "note": "交付的口语说法"
+    },
+    {
+      "query": "现在在哪个目录",
+      "expected": [
+        "working_directory"
+      ],
+      "note": "查当前目录"
+    },
+    {
+      "query": "有没有相关的技能可以用",
+      "expected": [
+        "skill"
+      ],
+      "note": "技能查询"
+    },
+    {
+      "query": "我需要你确认一下",
+      "expected": [
+        "ask_user_question"
+      ],
+      "note": "请求确认"
+    },
+    {
+      "query": "定个闹钟每天早上叫我",
+      "expected": [
+        "schedule_create"
+      ],
+      "note": "定时的另一种说法"
+    },
+    {
+      "query": "把所有定时任务列出来",
+      "expected": [
+        "schedule_list"
+      ],
+      "note": "列出定时任务"
+    },
+    {
+      "query": "把那个定时任务暂停",
+      "expected": [
+        "schedule_edit"
+      ],
+      "note": "编辑定时任务"
+    },
+    {
+      "query": "派一个助手去调研",
+      "expected": [
+        "subagent"
+      ],
+      "note": "委派子代理"
+    },
+    {
+      "query": "看看有几个助手在跑",
+      "expected": [
+        "list_agents"
+      ],
+      "note": "列出子代理"
+    },
+    {
+      "query": "给那个助手发个消息",
+      "expected": [
+        "send_message"
+      ],
+      "note": "给子代理发消息"
+    },
+    {
+      "query": "让那个助手先停一下",
+      "expected": [
+        "interrupt_agent"
+      ],
+      "note": "中断子代理"
+    },
+    {
+      "query": "把这件事记到长期记忆里",
+      "expected": [
+        "memory_store"
+      ],
+      "note": "保存记忆"
+    },
+    {
+      "query": "之前我们讨论过什么",
+      "expected": [
+        "memory_search"
+      ],
+      "note": "检索记忆"
+    },
+    {
+      "query": "我上次说过什么偏好",
+      "expected": [
+        "memory_search",
+        "memory_profile"
+      ],
+      "note": "查偏好"
+    },
+    {
+      "query": "当前的目标是什么",
+      "expected": [
+        "get_goal"
+      ],
+      "note": "查目标"
+    },
+    {
+      "query": "给我立一个长期目标",
+      "expected": [
+        "create_goal"
+      ],
+      "note": "建目标"
+    },
+    {
+      "query": "把这个目标标记为完成",
+      "expected": [
+        "update_goal"
+      ],
+      "note": "更新目标"
+    },
+    {
+      "query": "能并行跑多个任务吗",
+      "expected": [
+        "workflow",
+        "subagent"
+      ],
+      "note": "批量编排"
+    },
+    {
+      "query": "退出计划模式吧",
+      "expected": [
+        "exit_plan_mode"
+      ],
+      "note": "退出计划模式"
+    },
+    {
+      "query": "装一个插件",
+      "expected": [
+        "plugin_manager"
+      ],
+      "note": "插件管理"
+    },
+    {
+      "query": "服务器上有什么资源可以用",
+      "expected": [
+        "list_mcp_resources"
+      ],
+      "note": "列 MCP 资源"
+    },
+    {
+      "query": "有哪些模型可以选择",
+      "expected": [
+        "list_subagent_models"
+      ],
+      "note": "列模型"
+    },
+    {
+      "query": "看看这个截图",
+      "expected": [
+        "inspect_image",
+        "read_image"
+      ],
+      "note": "看图"
+    },
+    {
+      "query": "这段文字什么意思",
+      "expected": [
+        "read",
+        "inspect_image"
+      ],
+      "note": "泛问（应至少命中一个）"
+    },
+    {
+      "query": "帮我改一下文案",
+      "expected": [
+        "edit"
+      ],
+      "note": "改文本"
+    },
+    {
+      "query": "把文件复制一份",
+      "expected": [
+        "bash",
+        "write"
+      ],
+      "note": "文件操作"
+    },
+    {
+      "query": "搜索一下代码里的用法",
+      "expected": [
+        "grep"
+      ],
+      "note": "代码搜索"
+    },
+    {
+      "query": "现在跑的是什么进程",
+      "expected": [
+        "bash",
+        "job_list"
+      ],
+      "note": "进程查询"
+    },
+    {
+      "query": "这次会话的历史记录",
+      "expected": [
+        "memory_search",
+        "memory_context"
+      ],
+      "note": "会话历史"
+    },
+    {
+      "query": "帮我确认下这个事情",
+      "expected": [
+        "ask_user_question"
+      ],
+      "note": "确认"
+    },
+    {
+      "query": "把刚刚的结论整理进记忆",
+      "expected": [
+        "memory_store"
+      ],
+      "note": "整理记忆"
+    }
+  ]
+}
