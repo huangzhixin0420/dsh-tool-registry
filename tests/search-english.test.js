@@ -494,8 +494,13 @@ const GENERIC_PARAMETERS = {
 };
 
 test("英文 50 条在通用 schema 参数下召回与命中集不变，schemaText 只做尾部低权重重排", () => {
-  const { text, anchors } = extractSchemaSearch(GENERIC_PARAMETERS);
-  const decorated = ENTRIES.map((entry) => ({ ...entry, schemaText: text, schemaAnchors: anchors }));
+  const { text, anchors, valueAnchors } = extractSchemaSearch(GENERIC_PARAMETERS);
+  const decorated = ENTRIES.map((entry) => ({
+    ...entry,
+    schemaText: text,
+    schemaAnchors: anchors,
+    schemaValueAnchors: valueAnchors,
+  }));
   const setDrift = [];
   const rankDrift = [];
   let drifted = 0;

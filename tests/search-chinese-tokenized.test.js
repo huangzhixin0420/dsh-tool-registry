@@ -390,8 +390,14 @@ const GENERIC_PARAMETERS = {
 };
 
 test("挂上通用 schema 后既有 token 判定逐条不变", () => {
-  const { text, anchors } = extractSchemaSearch(GENERIC_PARAMETERS);
-  const entries = [{ ...WEIBO, cnKeywords: ["发布微博"], schemaText: text, schemaAnchors: anchors }];
+  const { text, anchors, valueAnchors } = extractSchemaSearch(GENERIC_PARAMETERS);
+  const entries = [{
+    ...WEIBO,
+    cnKeywords: ["发布微博"],
+    schemaText: text,
+    schemaAnchors: anchors,
+    schemaValueAnchors: valueAnchors,
+  }];
   const cases = [
     ["发布微博", [WEIBO.name]],
     // 「发」不在关键词 token 集 → 覆盖 1/2，短查询缺 token 仍不得命中；
@@ -413,7 +419,11 @@ test("schemaText 只在强命中已成立时补覆盖，不能替代强命中", 
     type: "object",
     properties: { mode: { type: "string", description: "正文输出" } },
   });
-  const schema = { schemaText: extracted.text, schemaAnchors: extracted.anchors };
+  const schema = {
+    schemaText: extracted.text,
+    schemaAnchors: extracted.anchors,
+    schemaValueAnchors: extracted.valueAnchors,
+  };
   // 7 个 token：关键词「获取微博热搜」强命中 4 个 → 4/7 ≈ 0.57 < 0.6；
   // schemaText 的「正文」补一个覆盖 token → 5/7 ≈ 0.71 >= 0.6，且强命中已成立。
   const strong = {

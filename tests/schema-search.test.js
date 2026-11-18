@@ -2,12 +2,14 @@
  * Task 1：参数 schema 的规范化检索文本抽取 + 目录传输。
  *
  * 契约（design「数据与接口」）：
- * - `extractSchemaSearch(parameters)` 返回 `{ text, anchors }`；`text` 键排序、
+ * - `extractSchemaSearch(parameters)` 返回 `{ text, anchors, valueAnchors }`；`text` 键排序、
  *   空白规范化、受节点/深度/字符上限约束；`anchors` 只取属性名、title、enum、
- *   const、examples 中的高精度词，参数 description 只进 `text` 不进 `anchors`。
+ *   const、examples 中的高精度词；`valueAnchors` 只取 title/enum/const/examples 的
+ *   **值**（不含属性名）——检索独立准入只能消费值锚点，否则 `path`/`offset` 这类
+ *   通用参数名会被小目录误判成专指词。参数 description 只进 `text`，不进任何锚点。
  * - 坏输入（环、抛错 getter、`__proto__`、非对象、超限）一律降级，绝不抛错。
  * - `ShadowRegistry.catalogTools()` 的 Map 值为
- *   `{ description, schemaText, schemaAnchors }`，名称键、reserved 过滤、
+ *   `{ description, schemaText, schemaAnchors, schemaValueAnchors }`，名称键、reserved 过滤、
  *   `managedNames()` 与准入 allow 集合不变。
  */
 
@@ -100,6 +102,35 @@ test("title / const / examples 进入 anchors", () => {
   assert.deepEqual(extractSchemaSearch(parameters).anchors, ["high", "max", "quality", "ultra"]);
 });
 
+test("valueAnchors 只收 title/enum/const/examples 的值，属性名只留在 anchors", () => {
+  const { anchors, valueAnchors } = extractSchemaSearch({
+    type: "object",
+    properties: {
+      destination: { type: "string", title: "Target file", enum: ["pdf", "csv"] },
+      mode: { const: "screenshot" },
+      samples: { examples: ["annotated"] },
+      path: { type: "string" },
+    },
+  });
+  // anchors 保持 Task 1 契约：属性名 + 关键字值。
+  assert.deepEqual(
+    anchors,
+    ["annotated", "csv", "destination", "mode", "path", "pdf", "samples", "screenshot", "target file"],
+  );
+  // valueAnchors 只有能力值：属性名 destination/mode/samples/path 一个都不在里面。
+  assert.deepEqual(valueAnchors, ["annotated", "csv", "pdf", "screenshot", "target file"]);
+});
+
+test("参数名与关键字同名时 valueAnchors 仍为空（属性名不是能力值）", () => {
+  const parameters = {
+    type: "object",
+    properties: { title: { type: "string" }, enum: { type: "string" } },
+  };
+  const { anchors, valueAnchors } = extractSchemaSearch(parameters);
+  assert.deepEqual(anchors, ["enum", "title"]);
+  assert.deepEqual(valueAnchors, []);
+});
+
 test("参数名恰为 title/enum/const/examples/properties 时按参数名处理，不套用关键字规则", () => {
   const parameters = {
     type: "object",
@@ -160,7 +191,11 @@ test("__proto__ 作为自有键被原样序列化，且不污染原型", () => {
 
 test("非对象 / 缺失参数返回空结果，不抛错", () => {
   for (const value of [undefined, null, "", "type", 42, [], true]) {
-    assert.deepEqual(extractSchemaSearch(value), { text: "", anchors: [] }, String(value));
+    assert.deepEqual(
+      extractSchemaSearch(value),
+      { text: "", anchors: [], valueAnchors: [] },
+      String(value),
+    );
   }
 });
 
@@ -227,7 +262,7 @@ function catalogDefinitions() {
   ];
 }
 
-test("catalogTools 值为 {description, schemaText, schemaAnchors}，名称集不变", () => {
+test("catalogTools 值为 {description, schemaText, schemaAnchors, schemaValueAnchors}，名称集不变", () => {
   const definitions = catalogDefinitions();
   const shadows = new ShadowRegistry({
     tools: { catalog: () => definitions },
@@ -242,8 +277,16 @@ test("catalogTools 值为 {description, schemaText, schemaAnchors}，名称集�
     description: "Convert office documents.",
     schemaText: extractSchemaSearch(pdfSchema()).text,
     schemaAnchors: ["csv", "format", "pdf"],
+    // pdfSchema 的 title "Format" 是关键字值，因此 format 也在值锚点里；
+    // 属性名本身（这里恰好同名）不构成额外来源。
+    schemaValueAnchors: ["csv", "format", "pdf"],
   });
-  assert.deepEqual(catalog.get("bare"), { description: "", schemaText: "", schemaAnchors: [] });
+  assert.deepEqual(catalog.get("bare"), {
+    description: "",
+    schemaText: "",
+    schemaAnchors: [],
+    schemaValueAnchors: [],
+  });
   assert.deepEqual(shadows.managedNames(), ["office_convert", "bare"]);
 });
 
@@ -267,6 +310,7 @@ test("catalogTools 不因坏 schema 抛错：整体降级为空 schema 文本", 
   assert.equal(info.description, "still searchable");
   assert.ok(info.schemaText.includes("[unreadable]"));
   assert.deepEqual(info.schemaAnchors, []);
+  assert.deepEqual(info.schemaValueAnchors, []);
 });
 
 test("managedNames 与 sync 的 allow 集合不受 catalogTools 值升级影响", () => {

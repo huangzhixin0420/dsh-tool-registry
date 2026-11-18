@@ -27,18 +27,34 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { matchEntries } from "../lib/tool-catalog.js";
 import { extractSchemaSearch } from "../lib/schema-search.js";
 
 const names = (hits) => hits.map((entry) => entry.name);
 
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+/** 真实 44 条目录快照（与 40 条中文基准同一份）。 */
+const ENTRIES = JSON.parse(
+  fs.readFileSync(path.join(HERE, "fixtures/catalog-toolset.json"), "utf8"),
+).entries;
+
 /** 用真实抽取器构造内部条目，形状与 `catalogTools()` 一致。 */
 function entry(name, description, parameters) {
-  const { text, anchors } = parameters === undefined
-    ? { text: "", anchors: [] }
-    : extractSchemaSearch(parameters);
-  return { name, description, schemaText: text, schemaAnchors: anchors };
+  if (parameters === undefined) {
+    return { name, description, schemaText: "", schemaAnchors: [], schemaValueAnchors: [] };
+  }
+  const { text, anchors, valueAnchors } = extractSchemaSearch(parameters);
+  return {
+    name,
+    description,
+    schemaText: text,
+    schemaAnchors: anchors,
+    schemaValueAnchors: valueAnchors,
+  };
 }
 
 // ============================================================
@@ -233,12 +249,17 @@ test("中文 schema anchor 支持中文查询", () => {
 
 test("坏 schema 字段不让搜索抛错，也不影响健康条目", () => {
   const broken = { name: "mcp__broken__schema", description: "Something unrelated." };
-  Object.defineProperty(broken, "schemaAnchors", {
+  Object.defineProperty(broken, "schemaValueAnchors", {
     enumerable: true,
     configurable: true,
-    get() { throw new Error("schemaAnchors getter 故障"); },
+    get() { throw new Error("schemaValueAnchors getter 故障"); },
   });
-  const wrongType = { name: "mcp__wrong__schema", description: "Something unrelated.", schemaAnchors: "pdf", schemaText: 42 };
+  const wrongType = {
+    name: "mcp__wrong__schema",
+    description: "Something unrelated.",
+    schemaValueAnchors: "pdf",
+    schemaText: 42,
+  };
   // 数组元素级 getter 抛错：只丢该元素，不得让整条搜索 reject。
   const elementBoom = ["pdf"];
   Object.defineProperty(elementBoom, 0, {
@@ -246,7 +267,12 @@ test("坏 schema 字段不让搜索抛错，也不影响健康条目", () => {
     configurable: true,
     get() { throw new Error("anchor 元素 getter 故障"); },
   });
-  const brokenElement = { name: "mcp__broken__element", description: "Nothing here.", schemaAnchors: elementBoom, schemaText: "" };
+  const brokenElement = {
+    name: "mcp__broken__element",
+    description: "Nothing here.",
+    schemaValueAnchors: elementBoom,
+    schemaText: "",
+  };
   const entries = [broken, wrongType, brokenElement, OFFICE_CONVERT];
   assert.deepEqual(
     names(matchEntries(entries, "pdf")),
@@ -261,4 +287,98 @@ test("schema 命中结果与目录输入顺序无关", () => {
   const reversed = names(matchEntries([...DIRECTORY].reverse(), "pdf"));
   assert.ok(forward.includes(OFFICE_CONVERT.name), `schema 命中必须先成立，实际=${JSON.stringify(forward)}`);
   assert.deepEqual(reversed, forward, "命中顺序必须只由条目内容决定");
+});
+
+// ============================================================
+// 真实 44 条目录 + 差异化 schema：通用属性名不得独立召回（fix round 1）
+// ============================================================
+
+/**
+ * 每工具一份差异化 schema（不是「人人同一份」）：
+ *
+ * - `path` 只出现在 read / grep / write；
+ * - `offset` / `limit` 只出现在 read / grep / web_fetch；
+ * - `content` 只出现在 write / present；
+ * - 能力值只写在 enum 里（web_fetch 的 pdf/html、present 的 markdown）。
+ *
+ * 44 条目录里这些属性名只出现 2–3 次，旧实现（属性名参与锚点 + DF 阈值 4）
+ * 会把它们判成稀有专指词：`offset` 从 0 命中变 3 条，`path` 新增 3 条。
+ * 修复后只有 title/enum/const/examples 的**值**能独立准入，属性名只在
+ * schemaText 里参与覆盖/低权重排序。
+ */
+const DIFFERENTIATED_SCHEMAS = {
+  read: {
+    type: "object",
+    properties: {
+      path: { type: "string" },
+      offset: { type: "integer" },
+      limit: { type: "integer" },
+    },
+  },
+  grep: {
+    type: "object",
+    properties: {
+      path: { type: "string" },
+      offset: { type: "integer" },
+      limit: { type: "integer" },
+    },
+  },
+  write: {
+    type: "object",
+    properties: { path: { type: "string" }, content: { type: "string" } },
+  },
+  present: {
+    type: "object",
+    properties: {
+      content: { type: "string" },
+      format: { type: "string", enum: ["text", "markdown"] },
+    },
+  },
+  web_fetch: {
+    type: "object",
+    properties: {
+      url: { type: "string" },
+      offset: { type: "integer" },
+      limit: { type: "integer" },
+      format: { type: "string", enum: ["text", "html", "pdf"] },
+    },
+  },
+};
+
+/** 真实目录快照 → 内部条目（有差异化 schema 的挂上，其余保持无 schema）。 */
+function differentiatedEntries() {
+  return ENTRIES.map((item) => (DIFFERENTIATED_SCHEMAS[item.name] === undefined
+    ? entry(item.name, item.description)
+    : entry(item.name, item.description, DIFFERENTIATED_SCHEMAS[item.name])));
+}
+
+test("真实 44 条目录 + 差异化 schema：通用属性名不新增任何命中", () => {
+  const plain = ENTRIES.map((item) => entry(item.name, item.description));
+  const decorated = differentiatedEntries();
+  assert.equal(decorated.length, 44, "目录快照固定 44 条");
+  assert.ok(
+    decorated.every((item) => Array.isArray(item.schemaValueAnchors)),
+    "条目必须携带 schemaValueAnchors（否则本用例测不到新字段）",
+  );
+  const drift = [];
+  for (const query of ["path", "offset", "limit", "content", "format", "url"]) {
+    const before = names(matchEntries(plain, query));
+    const after = names(matchEntries(decorated, query));
+    if (JSON.stringify(before) !== JSON.stringify(after)) {
+      drift.push(`「${query}」无 schema=${JSON.stringify(before)} 有 schema=${JSON.stringify(after)}`);
+    }
+  }
+  assert.deepEqual(drift, [], `通用属性名被当成专指词独立召回：\n${drift.join("\n")}`);
+  // 修复前实测：offset 0→3（read/grep/web_fetch）、path 0→3（grep/read/write）。
+  assert.deepEqual(names(matchEntries(plain, "offset")), [], "对照：无 schema 时 offset 零命中");
+});
+
+test("真实 44 条目录 + 差异化 schema：enum 值仍可独立召回", () => {
+  const decorated = differentiatedEntries();
+  assert.deepEqual(names(matchEntries(decorated, "pdf")), ["web_fetch"], "enum 值 pdf 必须召回 web_fetch");
+  assert.deepEqual(names(matchEntries(decorated, "markdown")), ["present"], "enum 值 markdown 必须召回 present");
+  assert.ok(
+    names(matchEntries(decorated, "html")).includes("web_fetch"),
+    "enum 值 html 必须召回 web_fetch",
+  );
 });

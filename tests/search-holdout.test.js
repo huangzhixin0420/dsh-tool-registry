@@ -142,8 +142,13 @@ const GENERIC_PARAMETERS = {
 };
 
 test("holdout 在通用 schema 参数下命中率与逐条排序不变", () => {
-  const { text, anchors } = extractSchemaSearch(GENERIC_PARAMETERS);
-  const decorated = ENTRIES.map((entry) => ({ ...entry, schemaText: text, schemaAnchors: anchors }));
+  const { text, anchors, valueAnchors } = extractSchemaSearch(GENERIC_PARAMETERS);
+  const decorated = ENTRIES.map((entry) => ({
+    ...entry,
+    schemaText: text,
+    schemaAnchors: anchors,
+    schemaValueAnchors: valueAnchors,
+  }));
   const drift = [];
   let recalled = 0;
   for (const item of HOLDOUT.queries) {

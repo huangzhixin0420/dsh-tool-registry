@@ -238,8 +238,13 @@ const GENERIC_PARAMETERS = {
 
 /** 给目录里每条工具挂上同一份通用 schema（模拟 Task 4 的真实接线）。 */
 function withGenericSchema(source) {
-  const { text, anchors } = extractSchemaSearch(GENERIC_PARAMETERS);
-  return source.map((entry) => ({ ...entry, schemaText: text, schemaAnchors: anchors }));
+  const { text, anchors, valueAnchors } = extractSchemaSearch(GENERIC_PARAMETERS);
+  return source.map((entry) => ({
+    ...entry,
+    schemaText: text,
+    schemaAnchors: anchors,
+    schemaValueAnchors: valueAnchors,
+  }));
 }
 
 test("通用 schema 参数挂满目录后，40 条基准的命中与排序逐条不变", () => {
