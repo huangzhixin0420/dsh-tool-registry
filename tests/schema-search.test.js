@@ -142,6 +142,27 @@ test("title 与属性名同名时只留在 anchors，不进入独立准入的 va
   );
 });
 
+test("enum/const/examples 的值与兄弟属性名同名时必须保留在 valueAnchors", () => {
+  // 布尔 flag 与 `format` enum 同时出现是常见 MCP 写法：
+  // `pdf` 是 enum 里的真实能力值，不能因为同 schema 里还有一个叫 `pdf` 的
+  // 布尔属性名就被挡掉；只有 title 来源的值才按属性名去重。
+  const { valueAnchors } = extractSchemaSearch({
+    type: "object",
+    properties: {
+      format: { type: "string", enum: ["pdf", "csv"] },
+      pdf: { type: "boolean" },
+      csv: { type: "boolean" },
+      mode: { const: "pdf" },
+      samples: { examples: ["csv"] },
+    },
+  });
+  assert.deepEqual(
+    valueAnchors,
+    ["csv", "pdf"],
+    "enum/const/examples 的专指能力值必须保留，即使与兄弟属性名同名",
+  );
+});
+
 test("参数名与关键字同名时 valueAnchors 仍为空（属性名不是能力值）", () => {
   const parameters = {
     type: "object",

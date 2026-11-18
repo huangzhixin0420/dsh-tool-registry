@@ -244,6 +244,39 @@ test("title 与属性名同名不得重新打开泛词通道", () => {
   );
 });
 
+test("enum 能力值与兄弟属性名同名时仍可独立召回", () => {
+  // 常见 MCP 形状：`format` 的 enum 声明 pdf/csv，另有同名布尔 flag。
+  // enum 值是真实能力值，必须能独立召回；布尔属性名本身仍不召回。
+  const office = entry("office_convert", "Convert office documents between types.", {
+    type: "object",
+    properties: {
+      format: { type: "string", enum: ["pdf", "csv"] },
+      pdf: { type: "boolean" },
+      csv: { type: "boolean" },
+    },
+  });
+  const plainRead = entry("read", "Read a UTF-8 text file and return line-numbered output.", {
+    type: "object",
+    properties: { path: { type: "string" } },
+  });
+  for (const query of ["pdf", "csv", "PDF"]) {
+    assert.deepEqual(
+      names(matchEntries([office, plainRead], query)),
+      ["office_convert"],
+      `「${query}」是 enum 里的真实能力值，必须召回 office_convert`,
+    );
+  }
+  const flagOnly = entry("browser_capture", "Open a page in a browser tab.", {
+    type: "object",
+    properties: { screenshot: { type: "boolean" } },
+  });
+  assert.deepEqual(
+    names(matchEntries([flagOnly], "screenshot")),
+    [],
+    "布尔属性名自身仍不得独立召回",
+  );
+});
+
 test("纯布尔属性名没有值锚点，不独立召回（已接受的漏召回边界）", () => {
   // 能力只写在布尔属性名里（`screenshot: { type: "boolean" }`）时没有任何
   // title/enum/const/examples 值可锚定。属性名一律不可独立准入，因此这类
