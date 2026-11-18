@@ -19,14 +19,18 @@
  * `dsh-experimental-tool-agent-team` 的 `send_message` 相撞，导致新建会话失败。
  * 已废弃，现为上面的 restrict 准入层（见 `lib/shadow.js` 模块注释的完整分析）。
  *
- * 目录与中文增强：`tool_search` 每次执行时仍从实时注册全集
+ * 目录与双语增强：`tool_search` 每次执行时仍从实时注册全集
  * （`ShadowRegistry.catalogTools()`）构造条目并按名称稳定排序；空查询按目录分页。
+ * `catalogTools()` 的值是 `{description, schemaText, schemaAnchors,
+ * schemaValueAnchors}`：`pdf`/`csv`/`screenshot` 这类能力常只写在参数 schema 里，
+ * 检索必须能看见。条目把四个字段原样带进匹配器，公开 hits 仍只有
+ * `name/description/activated`——schema 与生成词表都绝不外泄。
  * 默认 `autoMetadata=true` 时，root 协调器对 `name + 内容签名` 在后台单飞生成
- * 中文 `cnSummary/cnKeywords`，成功后原子写入
+ * 中文 `cnSummary/cnKeywords` 与英文 `enKeywords`，成功后原子写入
  * `$DSH_HOME/storages/tool-registry/search-metadata.json`。搜索热路径只同步装饰
- * 已命中的实时条目并立即返回，**零等待**：不 `await` 模型或缓存写盘；失败降级为
- * 原有本地检索。`autoMetadata=false` 时连 `dshHomePath()` 都不调用，完全本地，
- * 不读缓存、不写缓存、不调 LLM。缓存只增强中文召回，不决定工具存在、可见性、
+ * 当前语言路径需要的字段并立即返回，**零等待**：不 `await` 模型或缓存写盘；失败
+ * 降级为原有本地检索。`autoMetadata=false` 时连 `dshHomePath()` 都不调用，完全
+ * 本地，不读缓存、不写缓存、不调 LLM。缓存只增强召回，不决定工具存在、可见性、
  * 执行权或输出描述。
  *
  * 检索按查询语言分流：含汉字的查询走混合分词 token 覆盖召回 + 名称/英文描述
@@ -36,8 +40,16 @@
  * 的准入规则决定——强字段（名称/静态别名/动态关键词）至少命中一个查询 token，
  * 2–4 个有效 token 要求全覆盖，>4 个 token 要求覆盖率 ≥0.6；英文/中文描述与
  * 摘要只参与覆盖统计，不能单独召回。不含汉字的查询走按词匹配
- * （分词 + 轻量词形归一 + 确定性相关性排序 + 内置工具英文别名，
- * `lib/english-lexicon.js`），**绝不读取中文字段**，命中集与顺序逐字不变。
+ * （分词 + 轻量词形归一 + 确定性相关性排序 + 内置工具英文别名 +
+ * 生成英文同义词 `enKeywords`，`lib/english-lexicon.js` 与
+ * `lib/tool-catalog.js`），**绝不读取中文字段**；本地命中集与顺序与无生成词表时
+ * 逐字相同，`enKeywords` 只新增或确定性重排。
+ *
+ * 两条路径都消费参数 schema（`lib/schema-search.js` 抽取，Task 2 匹配）：
+ * 稀有 **schema 值锚点**（title/enum/const/examples 的值）可独立准入，
+ * `schemaText`（属性名、参数描述）只参与覆盖/低权重排序，属性名绝不独立召回。
+ * 中文生成元数据只进 CJK 路径，`enKeywords` 只进非 CJK 非空查询路径，空查询
+ * 不装饰任何生成字段——三条路径互不读取对方的缓存字段。
  * 生成词表就绪后中文结果允许新增命中与确定性重排，但既有基准/ holdout 的
  * 期望工具不得丢失；新工具首次出现时存在「首次搜索本地兜底 → 后台生成 →
  * 后续搜索命中」的中文冷启动窗口。旧「同步翻译目录到 catalog.json、reindex
@@ -62,9 +74,12 @@
  * 只激活 bash」，末页 footer 保留一句同义短提醒。**只改提示文本，不改检索与激活
  * 逻辑**——不注入系统提示，准入/分页/排序行为与 0.2.2 完全一致。
  *
- * 源码核实（DSH 0.2.2-rc.3.unified.1）：
- * - `catalog(scope)` 返回近者覆盖后的注册全集；`restrict({ includeOwn: true })`
- *   同时过滤继承层与 own 层，而 `view()` 仍是可见性与执行的唯一准入源；
+ * 源码核实（DSH 0.2.2-rc.3.unified.2）：
+ * - `catalog(scope)` 返回近者覆盖后的注册全集；unified.2 起投影为模型可见字段
+ *   （`name` / `description` / `parameters`，不含执行与展示回调，`parameters`
+ *   是深拷贝），因此 schema 检索读到的就是模型会看到的参数形状；
+ *   `restrict({ includeOwn: true })` 对继承层取交集并过滤本 scope 的 own 注册，
+ *   而 `view()` 仍是可见性与执行的唯一准入源；
  * - 步首顺序是 `tools.resolve()` → `systemPrompt.assemble({toolSet})`，`resolve()`
  *   每步按当前注册表重算 admitted 集（`dsh-agent-loop/lib/index.js:673-683`），
  *   所以准入刷新后，下一步的模型可见集随之更新；
@@ -102,6 +117,12 @@ import {
 
 const CJK_QUERY = /[\u3400-\u4dbf\u4e00-\u9fff]/;
 
+/** 含汉字的查询只消费的中文生成元数据字段（Task 3 缓存：cnSummary/cnKeywords）。 */
+const CHINESE_METADATA_FIELDS = Object.freeze(["cnSummary", "cnKeywords"]);
+
+/** 不含汉字且非空的查询只消费的英文生成同义词字段（Task 3 缓存：enKeywords）。 */
+const ENGLISH_METADATA_FIELDS = Object.freeze(["enKeywords"]);
+
 /** 插件名。 */
 export const name = "dsh-tool-registry";
 
@@ -133,16 +154,44 @@ function createMetadataRuntime(ctx) {
       store.load();
     } catch (error) {
       ctx.logger?.warn?.(
-        `dsh-tool-registry: 自动中文元数据初始化失败，已降级为纯本地检索：${error?.message ?? String(error)}`,
+        `dsh-tool-registry: 自动元数据初始化失败，已降级为纯本地检索：${error?.message ?? String(error)}`,
       );
     }
     const coordinator = new MetadataCoordinator({ store, logger: ctx.logger });
     return { store, coordinator };
   } catch (error) {
     ctx.logger?.warn?.(
-      `dsh-tool-registry: 自动中文元数据初始化失败，已降级为纯本地检索：${error?.message ?? String(error)}`,
+      `dsh-tool-registry: 自动元数据初始化失败，已降级为纯本地检索：${error?.message ?? String(error)}`,
     );
     return undefined;
+  }
+}
+
+/**
+ * 把协调器返回值里的可选元数据字段按位置与名字合并回实时条目。
+ *
+ * 元数据只增强召回：合并结果绝不新增/删除条目，也不改 `name` / `description`。
+ * 装饰项的字段可能是抛错的 getter（数组元素、字段、`name` 都由调用链保护），
+ * 任一异常都回退到纯实时条目，绝不让 `tool_search` reject。
+ *
+ * @param {Array<object>} entries - 实时目录条目。
+ * @param {Array<object>} resolved - 协调器返回值（与 entries 等长）。
+ * @param {readonly string[]} fields - 本次查询允许读取的字段。
+ * @param {{warn?: (message: string) => void}} [logger] - 插件日志。
+ * @returns {Array<object>} 装饰后的新数组；异常时原样返回 entries。
+ */
+function decorateEntries(entries, resolved, fields, logger) {
+  try {
+    return entries.map((entry, index) => {
+      const decorated = resolved[index];
+      if (!decorated || typeof decorated !== "object" || decorated.name !== entry.name) return entry;
+      const merged = { ...entry };
+      for (const field of fields) merged[field] = decorated[field];
+      return merged;
+    });
+  } catch (error) {
+    logger?.warn?.(`dsh-tool-registry: 元数据装饰失败，已降级为实时本地检索：${error?.message ?? String(error)}`);
+    return entries;
   }
 }
 
@@ -219,7 +268,9 @@ export function installOnAgent(ctx, config, options = {}) {
       "Search the tool catalog only when the current task needs a capability you do not already have. "
       + "Returns tool names with one-line descriptions. "
       + "Call with an empty query to page through the whole catalog (stable name order); "
-      + "with a query, tools whose name, English description, or built-in Chinese alias matches are returned. "
+      + "with a query, tools whose name, description, parameter schema (formats or actions declared "
+      + "only in arguments, such as pdf/csv/screenshot), or built-in Chinese alias matches are returned. "
+      + "Chinese and English queries are both supported; generated bilingual synonyms extend recall on both sides. "
       + "Consider only the essential tools the task requires, then activate the smallest set needed to finish it. "
       + "Do not pre-activate tools, and do not stack tools that overlap in function for backup or convenience. "
       + "If bash alone can complete the task, activate only bash and no other specialized tool.",
@@ -227,7 +278,7 @@ export function installOnAgent(ctx, config, options = {}) {
       query: {
         type: "string",
         required: true,
-        description: "Empty string to browse the catalog, or keyword(s) matched against tool names, English descriptions, and built-in Chinese aliases.",
+        description: "Empty string to browse the catalog, or keyword(s) matched against tool names, descriptions, parameter schemas, and Chinese/English aliases or generated synonyms.",
       },
       limit: {
         type: "number",
@@ -285,38 +336,31 @@ export function installOnAgent(ctx, config, options = {}) {
       shadows.sync(ctx);
       // 目录直出：每次执行都从实时注册全集取全量（新增/注销工具即时反映），
       // 按名称稳定排序；协调器只同步装饰已有条目，不决定工具存在。全程不 await 模型。
-      // 值已升级为 {description, schemaText, schemaAnchors}：这里仍只消费描述，
-      // schema 字段的检索接入属于后续任务，条目形状在此保持不变。
+      // 条目内部携带 schema 检索字段：能力词（pdf/csv/screenshot）常只写在参数
+      // schema 里，公开 hits 仍只有 name/description/activated，schema 绝不外泄。
       const live = shadows.catalogTools();
       const entries = [...live.entries()]
         .map(([entryName, info]) => ({
           name: entryName,
           description: oneLineSummary(info.description),
+          schemaText: info.schemaText,
+          schemaAnchors: info.schemaAnchors,
+          schemaValueAnchors: info.schemaValueAnchors,
         }))
         .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-      // 先归一化并分类 query：英文与空查询绝不触碰协调器返回值里的 cn* 字段。
+      // 先归一化并分类 query：中文只消费 cn*，非 CJK 非空查询只消费 enKeywords，
+      // 空查询不装饰任何字段——三条路径互不读取对方的生成元数据。
       const query = typeof args.query === "string" ? args.query : "";
-      const isChineseQuery = query.trim().length > 0 && CJK_QUERY.test(query);
+      const trimmed = query.trim();
+      const isChineseQuery = trimmed.length > 0 && CJK_QUERY.test(query);
+      const fields = isChineseQuery ? CHINESE_METADATA_FIELDS : trimmed.length > 0 ? ENGLISH_METADATA_FIELDS : [];
       const resolved = resolveMetadata(entries);
-      // 只有 CJK 分支附加/消费 cnSummary / cnKeywords；其余查询与空查询沿用实时
-      // 条目。协调器仍被同步调用以保留后台生成，但不 await 模型或缓存写盘。
-      // 装饰项的 name / cn* / 数组索引可能是抛错的 getter；整个循环纳入保护，
-      // 任一异常都回退到纯实时条目，绝不让中文 tool_search reject。
-      let searchable = entries;
-      if (isChineseQuery) {
-        try {
-          searchable = entries.map((entry, index) => {
-            const decorated = resolved[index];
-            return decorated && typeof decorated === "object" && decorated.name === entry.name
-              ? { ...entry, cnSummary: decorated.cnSummary, cnKeywords: decorated.cnKeywords }
-              : entry;
-          });
-        } catch (error) {
-          ctx.logger?.warn?.(`dsh-tool-registry: 中文元数据装饰失败，已降级为实时本地检索：${error?.message ?? String(error)}`);
-          searchable = entries;
-        }
-      }
-      const matched = query.trim().length === 0 ? entries : matchEntries(searchable, query);
+      // 协调器仍被同步调用以保留后台生成，但不 await 模型或缓存写盘；装饰项只
+      // 按位置与名字合并到实时条目上，绝不新增/删除条目或改写 name/description。
+      const searchable = fields.length === 0
+        ? entries
+        : decorateEntries(entries, resolved, fields, ctx.logger);
+      const matched = trimmed.length === 0 ? entries : matchEntries(searchable, query);
       const page = normalizePageArgs(args);
       const result = paginate(matched, page);
       return {
@@ -641,7 +685,7 @@ export function apply(ctx, config) {
       try {
         metadataCoordinator.dispose();
       } catch (error) {
-        ctx.logger?.warn?.(`dsh-tool-registry: 自动中文元数据清理失败：${error?.message ?? String(error)}`);
+        ctx.logger?.warn?.(`dsh-tool-registry: 自动元数据清理失败：${error?.message ?? String(error)}`);
       }
     }
     const releasing = [];

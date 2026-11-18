@@ -22,7 +22,8 @@
  *    `cnKeywords` 时，英文路径必须逐字相同，甚至不得读取这些字段。
  * 3. **词条必须含 CJK**：结构上禁掉 ASCII 词条这类漂移源。
  * 4. **名称精确查询、无命中串、伪随机垃圾串**不得被污染。
- * 5. **Task 3 起英文动态元数据（`enKeywords`）只做召回增强**：当前签名的生成
+ * 5. **Task 4：`enKeywords` 只属英文路径**——含汉字与空查询绝不读取该字段。
+ * 6. **Task 3 起英文动态元数据（`enKeywords`）只做召回增强**：当前签名的生成
  *    同义词可以新增或重排英文命中，但绝不删除既有本地命中、不改变命中顺序的
  *    相对关系；字段缺失/非法/抛错时结果与没有该字段逐字相同（陈旧的或坏掉的
  *    元数据永远不是权威），并且同一输入的输出恒等、与输入顺序无关。
@@ -331,6 +332,30 @@ test("带 enKeywords 的目录仍确定：重复调用、输入顺序打乱都�
       namesOf(matchEntries([...entries].reverse(), item.query)),
       first,
       `「${item.query}」不得依赖输入顺序`,
+    );
+  }
+});
+
+test("中文路径绝不读取 enKeywords（getter 读取即抛错）", () => {
+  // 真实 tool_search 对 CJK 查询只装饰 cn*，本条守住匹配器层面同一条边界：
+  // 英文生成同义词不得参与任何中文命中或排序。
+  const entries = ENTRIES.map((entry) => {
+    const clone = { ...entry };
+    Object.defineProperty(clone, "enKeywords", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        throw new Error("中文路径读取了 enKeywords");
+      },
+    });
+    return clone;
+  });
+  for (const query of ["读取文本文件", "搜索文件内容", "发微博", "运行终端命令", "量子纠缠"]) {
+    assert.doesNotThrow(() => matchEntries(entries, query), `「${query}」不得读取 enKeywords`);
+    assert.deepEqual(
+      namesOf(matchEntries(entries, query)),
+      namesOf(matchEntries(ENTRIES, query)),
+      `「${query}」中文命中集与顺序必须与没有 enKeywords 时逐字相同`,
     );
   }
 });

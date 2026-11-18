@@ -38,7 +38,7 @@
 - 不在 `tool_search` 中同步翻译，不因生成失败让搜索或会话失败。
 - 不捆绑 300 MiB 向量模型，不默认下载模型，不要求用户配置向量服务。
 - 不在本期实现具体向量模型运行时；只定义可选增强边界，避免把未验证依赖塞入本次修复。
-- 不承诺检测当前目录接口拿不到的参数 schema 单独变化。
+- 不承诺检测当前目录接口拿不到的参数 schema 单独变化（2026-11-18 起目录已暴露参数 schema，该能力已补齐，见 `2026-11-18-schema-bilingual-search-design.md`）。
 - 不在设计批准前改功能代码；不在本次设计中擅自提交、推送或发布生产。
 
 ## 已考虑方案
@@ -73,13 +73,16 @@
 
 ## 目录快照与变化检测
 
-每次搜索仍先执行 `shadows.sync(ctx)` 和 `ShadowRegistry.catalogTools()`，取得实时 `Map<name, description>`。排序、分页和权限逻辑保持现状。
+每次搜索仍先执行 `shadows.sync(ctx)` 和 `ShadowRegistry.catalogTools()`，取得实时目录快照。当时的形状是 `Map<name, description>`；**2026-11-18 起已升级为 `Map<name, {description, schemaText, schemaAnchors, schemaValueAnchors}>`**（见 `2026-11-18-schema-bilingual-search-design.md`），排序、分页和权限逻辑保持现状。
 
 为每个工具计算内容签名：
 
 ```text
-SHA-256(metadataPromptVersion + "\0" + name + "\0" + normalizedDescription)
+SHA-256(metadataPromptVersion + "\0" + name + "\0" + normalizedDescription + "\0" + normalizedSchemaText)
 ```
+
+`normalizedSchemaText` 是 2026-11-18 起加入的规范化参数 schema 文本（缺省为空串，
+旧调用点签名不变）；键顺序或空白变化不改变签名。本设计批准时签名只含描述。
 
 - 新增：实时目录存在，缓存无当前 `name + signature` 条目。
 - 变化：名称相同但当前签名没有元数据；旧签名条目不得附加到新描述。
@@ -89,7 +92,7 @@ SHA-256(metadataPromptVersion + "\0" + name + "\0" + normalizedDescription)
 
 **跨 Agent 边界**：单个 Agent 的快照不是全局注销证据。A 的目录缺少 B 的 own 层工具时，不得删除 B 的共享元数据。持久缓存中的孤儿条目以 `lastSeen` 做 30 天惰性回收；回收只节省磁盘，不影响正确性。相同名称但不同描述的 Agent 工具以不同签名共存，避免来回重建。
 
-当前 `catalogTools()` 只暴露名称和描述，因此第一版只保证这两类内容的变化检测。若以后目录暴露参数 schema，可把规范化 schema 加入签名；本设计不伪造当前不具备的能力。
+本设计批准时 `catalogTools()` 只暴露名称和描述，因此第一版只保证这两类内容的变化检测。**2026-11-18 已按这条预留把规范化参数 schema 加入签名**：参数语义变化会重新生成，仅键顺序或空白变化不会。
 
 `metadataPromptVersion` 用于生成契约或提示词升级后的主动失效，不因用户切换模型而重建全目录。
 

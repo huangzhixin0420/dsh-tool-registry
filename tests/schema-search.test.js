@@ -121,6 +121,27 @@ test("valueAnchors 只收 title/enum/const/examples 的值，属性名只留在 
   assert.deepEqual(valueAnchors, ["annotated", "csv", "pdf", "screenshot", "target file"]);
 });
 
+test("title 与属性名同名时只留在 anchors，不进入独立准入的 valueAnchors", () => {
+  // 真实 MCP/第三方 schema 常把参数 label 写成 title 且与属性名同名
+  // （`format: { title: "Format" }`）。若这种值进入独立准入锚点，`format` /
+  // `path` 这类通用参数名就会借 title 重新变成专指词，绕过 Task 2 的泛词门控。
+  const { anchors, valueAnchors } = extractSchemaSearch({
+    type: "object",
+    properties: {
+      format: { type: "string", title: "Format", enum: ["pdf"] },
+      path: { type: "string", title: "Path" },
+      destination: { type: "string", title: "path" },
+    },
+  });
+  // anchors 仍是「属性名 + 关键字值」的 Task 1 契约，行为不变。
+  assert.deepEqual(anchors, ["destination", "format", "path", "pdf"]);
+  assert.deepEqual(
+    valueAnchors,
+    ["pdf"],
+    "与任意属性名同名的 title 值只是参数标签，不得成为独立准入锚点",
+  );
+});
+
 test("参数名与关键字同名时 valueAnchors 仍为空（属性名不是能力值）", () => {
   const parameters = {
     type: "object",
@@ -277,9 +298,9 @@ test("catalogTools 值为 {description, schemaText, schemaAnchors, schemaValueAn
     description: "Convert office documents.",
     schemaText: extractSchemaSearch(pdfSchema()).text,
     schemaAnchors: ["csv", "format", "pdf"],
-    // pdfSchema 的 title "Format" 是关键字值，因此 format 也在值锚点里；
-    // 属性名本身（这里恰好同名）不构成额外来源。
-    schemaValueAnchors: ["csv", "format", "pdf"],
+    // pdfSchema 的 title 值 "Format" 与属性名同名，只留在合并锚点里；
+    // 独立准入的值锚点只有真正的能力值 csv/pdf（Task 4 泛词通道复核）。
+    schemaValueAnchors: ["csv", "pdf"],
   });
   assert.deepEqual(catalog.get("bare"), {
     description: "",

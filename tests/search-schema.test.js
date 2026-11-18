@@ -217,6 +217,50 @@ test("参数 description 只进 schemaText：不得单独召回", () => {
   assert.deepEqual(names(matchEntries([textOnly], "pdf")), [], "schemaText-only 不得独立召回");
 });
 
+test("title 与属性名同名不得重新打开泛词通道", () => {
+  const titled = entry("office_convert", "Convert office documents between types.", {
+    type: "object",
+    properties: {
+      path: { type: "string", title: "Path" },
+      format: { type: "string", title: "Format", enum: ["pdf"] },
+      destination: { type: "string", title: "path" },
+    },
+  });
+  const plainRead = entry("read", "Read a UTF-8 text file and return line-numbered output.", {
+    type: "object",
+    properties: { path: { type: "string" } },
+  });
+  for (const query of ["path", "format"]) {
+    assert.deepEqual(
+      names(matchEntries([titled, plainRead], query)),
+      [],
+      `「${query}」不得靠同名 title 独立召回`,
+    );
+  }
+  assert.deepEqual(
+    names(matchEntries([titled, plainRead], "pdf")),
+    ["office_convert"],
+    "真正的能力值仍可独立召回",
+  );
+});
+
+test("纯布尔属性名没有值锚点，不独立召回（已接受的漏召回边界）", () => {
+  // 能力只写在布尔属性名里（`screenshot: { type: "boolean" }`）时没有任何
+  // title/enum/const/examples 值可锚定。属性名一律不可独立准入，因此这类
+  // 能力词无法召回——这是为了不打开泛词通道而**接受**的边界，不加手工词表。
+  const toggles = entry("browser_capture", "Open a page in a browser tab.", {
+    type: "object",
+    properties: {
+      screenshot: { type: "boolean" },
+      pdf: { type: "boolean" },
+    },
+  });
+  assert.deepEqual(names(matchEntries([toggles], "screenshot")), []);
+  assert.deepEqual(names(matchEntries([toggles], "pdf")), []);
+  // 工具仍可通过名称/描述检索（`browser`、`capture`）。
+  assert.deepEqual(names(matchEntries([toggles], "browser capture")), ["browser_capture"]);
+});
+
 test("同一条 anchor 被多数工具共享时不再稀有，不得独立召回", () => {
   const shared = ["alpha", "beta", "gamma"].map((name) => entry(name, "A generic tool.", {
     type: "object",

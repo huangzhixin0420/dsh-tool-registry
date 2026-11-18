@@ -14,11 +14,11 @@ import { DEFAULT_LIMIT, MAX_LIMIT, oneLineSummary } from "../lib/tool-catalog.js
 /** 本插件的标准测试设置：直接安装网关时不传协调器，保持纯本地路径。 */
 const SETTINGS = { enabled: true };
 
-function makeTool(name, description = `tool ${name}`) {
+function makeTool(name, description = `tool ${name}`, parameters = { type: "object", properties: {} }) {
   return {
     name,
     description,
-    parameters: { type: "object", properties: {} },
+    parameters,
     output: { schema: { type: "object" }, render: () => [{ type: "text", text: "ok" }] },
     execute: async () => ({ ok: name }),
   };
@@ -29,6 +29,7 @@ function makeTool(name, description = `tool ${name}`) {
  * @param {object} options - 选项。
  * @param {string[]} [options.rootToolNames] - root 工具名列表。
  * @param {Record<string, string>} [options.descriptions] - 工具名 → 描述。
+ * @param {Record<string, object>} [options.parameters] - 工具名 → 参数 JSON Schema。
  * @param {object} [options.llm] - 挂到 ctx 的 llm 服务（用于断言零 LLM 调用）。
  */
 async function harness(options = {}) {
@@ -44,7 +45,7 @@ async function harness(options = {}) {
     },
   });
   for (const name of rootToolNames) {
-    ctx.tools.register(makeTool(name, options.descriptions?.[name]));
+    ctx.tools.register(makeTool(name, options.descriptions?.[name], options.parameters?.[name]));
   }
 
   const agent = { id: "a1" };
@@ -423,6 +424,88 @@ test("结果含 activated 标记（已激活的工具）", async () => {
   const byName = Object.fromEntries(result.hits.map((h) => [h.name, h.activated]));
   assert.equal(byName.read, true);
   assert.equal(byName.write, false);
+});
+
+// ============================================================
+// Task 4：真实 tool_search 接入参数 schema（无协调器 = autoMetadata=false 路径）
+// ============================================================
+
+/**
+ * 能力只写在参数 schema 里：描述刻意不含任何格式词，`format` 的 enum 值
+ * `pdf`/`csv` 是唯一能指认能力的字段（design「数据与接口」的生产形状）。
+ */
+const OFFICE_CONVERT_PARAMETERS = {
+  type: "object",
+  properties: {
+    // title 与属性名同名是真实 MCP/第三方 schema 的常见写法：它不得让
+    // `format` / `path` 这些通用参数名重新变成可独立召回的能力词。
+    path: { type: "string", title: "Path", description: "Source document path." },
+    format: { type: "string", title: "Format", enum: ["pdf", "csv", "docx"] },
+  },
+};
+
+/** read + office_convert 的最小真实目录；不传协调器，等价 `autoMetadata=false`。 */
+function harnessWithSchemaTool() {
+  return harness({
+    rootToolNames: ["read", "office_convert"],
+    descriptions: {
+      read: "Read a UTF-8 text file and return line-numbered output.",
+      office_convert: "Convert office documents between types.",
+    },
+    parameters: { office_convert: OFFICE_CONVERT_PARAMETERS },
+  });
+}
+
+test("schema 独有能力在无协调器路径可被中英文查询命中", async () => {
+  const { step, callTool, llmCalls } = await harnessWithSchemaTool();
+  const { toolSet } = await step();
+  for (const query of ["pdf", "PDF", "csv", "把报告转成pdf", "把表格转成csv"]) {
+    const result = await callTool("tool_search", { query }, toolSet);
+    assert.ok(
+      result.hits.some((hit) => hit.name === "office_convert"),
+      `「${query}」必须命中 office_convert，实际=${JSON.stringify(result.hits.map((hit) => hit.name))}`,
+    );
+  }
+  assert.equal(llmCalls(), 0, "schema 本地检索不得调用 LLM");
+});
+
+test("schema 命中不改变 hits 形状与描述", async () => {
+  const { step, callTool } = await harnessWithSchemaTool();
+  const { toolSet } = await step();
+  const result = await callTool("tool_search", { query: "pdf" }, toolSet);
+  for (const hit of result.hits) {
+    assert.deepEqual(Object.keys(hit).sort(), ["activated", "description", "name"]);
+  }
+  const hit = result.hits.find((item) => item.name === "office_convert");
+  assert.ok(hit, "前置：pdf 命中 office_convert");
+  assert.equal(hit.description, "Convert office documents between types.", "描述不得拼进 schema 能力词");
+  assert.equal(hit.activated, false);
+  assert.deepEqual(Object.keys(result).sort(), ["hits", "nextOffset", "offset", "total"]);
+});
+
+test("schema 命中后激活与执行链路照旧", async () => {
+  const { step, callTool } = await harnessWithSchemaTool();
+  const first = await step();
+  const found = await callTool("tool_search", { query: "pdf" }, first.toolSet);
+  assert.deepEqual(found.hits.map((hit) => hit.name), ["office_convert"]);
+  const activated = await callTool("tool_activate", { names: ["office_convert"] }, first.toolSet);
+  assert.deepEqual(activated, { activated: ["office_convert"], unknown: [] });
+  const second = await step();
+  const executed = await callTool("office_convert", { path: "a.docx", format: "pdf" }, second.toolSet);
+  assert.deepEqual(executed, { ok: "office_convert" }, "schema 召回的工具必须真正可执行");
+});
+
+test("通用参数名不刷目录：format / path 不得独立召回", async () => {
+  const { step, callTool } = await harnessWithSchemaTool();
+  const { toolSet } = await step();
+  for (const query of ["format", "path"]) {
+    const result = await callTool("tool_search", { query }, toolSet);
+    assert.deepEqual(
+      result.hits.map((hit) => hit.name),
+      [],
+      `泛词「${query}」不得靠 schema 独立召回，实际=${JSON.stringify(result.hits.map((hit) => hit.name))}`,
+    );
+  }
 });
 
 // ============================================================
