@@ -285,11 +285,13 @@ export function installOnAgent(ctx, config, options = {}) {
       shadows.sync(ctx);
       // 目录直出：每次执行都从实时注册全集取全量（新增/注销工具即时反映），
       // 按名称稳定排序；协调器只同步装饰已有条目，不决定工具存在。全程不 await 模型。
+      // 值已升级为 {description, schemaText, schemaAnchors}：这里仍只消费描述，
+      // schema 字段的检索接入属于后续任务，条目形状在此保持不变。
       const live = shadows.catalogTools();
       const entries = [...live.entries()]
-        .map(([entryName, description]) => ({
+        .map(([entryName, info]) => ({
           name: entryName,
-          description: oneLineSummary(description),
+          description: oneLineSummary(info.description),
         }))
         .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
       // 先归一化并分类 query：英文与空查询绝不触碰协调器返回值里的 cn* 字段。
