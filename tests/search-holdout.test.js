@@ -31,6 +31,7 @@ import { fileURLToPath } from "node:url";
 
 import { matchEntries } from "../lib/tool-catalog.js";
 import { STATIC_LEXICON } from "../lib/static-lexicon.js";
+import { extractSchemaSearch } from "../lib/schema-search.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOLDOUT = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures/catalog-holdout.json"), "utf8"));
@@ -121,4 +122,38 @@ test("holdout 汇总：命中率不得低于本次实测下界，并记录 Top1/
     hits >= HOLDOUT_FLOOR,
     `holdout 命中 ${hits}/${rows.length}，低于下界 ${HOLDOUT_FLOOR}。未命中：\n${misses.join("\n")}`,
   );
+});
+
+// ============================================================
+// schema 泛词：holdout 挂了参数 schema 后不得漂移
+// ============================================================
+
+/** 真实工具人人皆有的通用参数：必须被判成泛词，只作覆盖/低权重。 */
+const GENERIC_PARAMETERS = {
+  type: "object",
+  properties: {
+    path: { type: "string", description: "A file path." },
+    format: { type: "string", description: "Output format." },
+    content: { type: "string", description: "Text content." },
+    url: { type: "string", description: "Target URL." },
+    offset: { type: "integer" },
+    limit: { type: "integer" },
+  },
+};
+
+test("holdout 在通用 schema 参数下命中率与逐条排序不变", () => {
+  const { text, anchors } = extractSchemaSearch(GENERIC_PARAMETERS);
+  const decorated = ENTRIES.map((entry) => ({ ...entry, schemaText: text, schemaAnchors: anchors }));
+  const drift = [];
+  let recalled = 0;
+  for (const item of HOLDOUT.queries) {
+    const before = matchEntries(ENTRIES, item.query).map((entry) => entry.name);
+    const after = matchEntries(decorated, item.query).map((entry) => entry.name);
+    if (JSON.stringify(before) !== JSON.stringify(after)) {
+      drift.push(`「${item.query}」无 schema=${JSON.stringify(before)} 有 schema=${JSON.stringify(after)}`);
+    }
+    if (after.some((name) => item.expected.includes(name))) recalled += 1;
+  }
+  assert.deepEqual(drift, [], `schema 泛词参数让 holdout 漂移：\n${drift.slice(0, 8).join("\n")}`);
+  assert.equal(recalled, HOLDOUT_FLOOR, `挂 schema 后 holdout 召回 ${recalled}/${HOLDOUT.queries.length}`);
 });

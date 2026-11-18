@@ -29,6 +29,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { matchEntries, matchEntriesWithoutChineseLexicon } from "../lib/tool-catalog.js";
+import { extractSchemaSearch } from "../lib/schema-search.js";
 
 const FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
 const QUERY_PATH = path.join(FIXTURE_DIR, "catalog-queries.json");
@@ -212,4 +213,57 @@ test("空查询仍返回空数组（浏览分支由调用方处理）", () => {
 
 test("未知查询返回空数组（词表不得无差别命中）", () => {
   assert.deepEqual(matchEntries(entries, "zzz_不存在的查询_qq"), []);
+});
+
+// ============================================================
+// schema 泛词：真实集成会给每个工具挂参数 schema，基准不得因此漂移
+// ============================================================
+
+/**
+ * 真实工具参数 schema 的通用形态：`path` / `format` / `content` / `url` /
+ * `offset` / `limit` 几乎每个工具都有。它们必须被文档频率判成泛词，只参与
+ * 覆盖与低权重排序，不能独立召回。
+ */
+const GENERIC_PARAMETERS = {
+  type: "object",
+  properties: {
+    path: { type: "string", description: "A file path." },
+    format: { type: "string", description: "Output format." },
+    content: { type: "string", description: "Text content." },
+    url: { type: "string", description: "Target URL." },
+    offset: { type: "integer" },
+    limit: { type: "integer" },
+  },
+};
+
+/** 给目录里每条工具挂上同一份通用 schema（模拟 Task 4 的真实接线）。 */
+function withGenericSchema(source) {
+  const { text, anchors } = extractSchemaSearch(GENERIC_PARAMETERS);
+  return source.map((entry) => ({ ...entry, schemaText: text, schemaAnchors: anchors }));
+}
+
+test("通用 schema 参数挂满目录后，40 条基准的命中与排序逐条不变", () => {
+  const decorated = withGenericSchema(entries);
+  const drift = [];
+  for (const item of queryData.queries) {
+    const before = matchEntries(entries, item.query).map((entry) => entry.name);
+    const after = matchEntries(decorated, item.query).map((entry) => entry.name);
+    if (JSON.stringify(before) !== JSON.stringify(after)) {
+      drift.push(`「${item.query}」无 schema=${JSON.stringify(before)} 有 schema=${JSON.stringify(after)}`);
+    }
+  }
+  assert.deepEqual(drift, [], `schema 泛词参数改变了基准结果：\n${drift.join("\n")}`);
+});
+
+test("schema 泛词不得给目录新增命中（命中集与无 schema 时相同）", () => {
+  const decorated = withGenericSchema(entries);
+  const drift = [];
+  for (const query of ["path", "format", "content"]) {
+    const before = matchEntries(entries, query).map((entry) => entry.name);
+    const after = matchEntries(decorated, query).map((entry) => entry.name);
+    if (JSON.stringify(before) !== JSON.stringify(after)) {
+      drift.push(`「${query}」无 schema=${JSON.stringify(before)} 有 schema=${JSON.stringify(after)}`);
+    }
+  }
+  assert.deepEqual(drift, [], `schema 泛词造成了新增命中：\n${drift.join("\n")}`);
 });

@@ -34,6 +34,7 @@ import { fileURLToPath } from "node:url";
 
 import { matchEntries } from "../lib/tool-catalog.js";
 import { lexiconMatches } from "../lib/static-lexicon.js";
+import { extractSchemaSearch } from "../lib/schema-search.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENTRIES = JSON.parse(
@@ -469,4 +470,62 @@ test("C1：别名长句的对照——已有结构性强信号的查询不受影
   // 反向确认修复没有依赖「放宽一切」：名称/短语命中路径的行为不变。
   assert.deepEqual(names(matchEntries(ENTRIES, "terminal")), ["bash"]);
   assert.ok(names(matchEntries(ENTRIES, "halt the agent")).includes("interrupt_agent"));
+});
+
+// ============================================================
+// schema 泛词：真实集成会给每个工具挂参数 schema，英文 50 条不得漂移
+// ============================================================
+
+/**
+ * 真实工具参数 schema 的通用形态：`path` / `format` / `content` / `url` 等。
+ * 它们几乎人人都有，必须被文档频率判成泛词——只参与低权重排序，不能独立召回，
+ * 也不能改动既有词的 idf（否则历史排序会漂移）。
+ */
+const GENERIC_PARAMETERS = {
+  type: "object",
+  properties: {
+    path: { type: "string", description: "A file path." },
+    format: { type: "string", description: "Output format." },
+    content: { type: "string", description: "Text content." },
+    url: { type: "string", description: "Target URL." },
+    offset: { type: "integer" },
+    limit: { type: "integer" },
+  },
+};
+
+test("英文 50 条在通用 schema 参数下召回与命中集不变，schemaText 只做尾部低权重重排", () => {
+  const { text, anchors } = extractSchemaSearch(GENERIC_PARAMETERS);
+  const decorated = ENTRIES.map((entry) => ({ ...entry, schemaText: text, schemaAnchors: anchors }));
+  const setDrift = [];
+  const rankDrift = [];
+  let drifted = 0;
+  for (const item of FIXTURE.queries) {
+    const before = names(matchEntries(ENTRIES, item.query));
+    const after = names(matchEntries(decorated, item.query));
+    // 命中集必须逐条相同：schema 泛词不得新增或丢失任何工具。
+    if (JSON.stringify([...before].sort()) !== JSON.stringify([...after].sort())) {
+      setDrift.push(`「${item.query}」无 schema=${JSON.stringify(before)} 有 schema=${JSON.stringify(after)}`);
+    }
+    // expected 的排名不得退化：尾部的同分重排是 spec 允许的低权重排序信号
+    // （「schema 的描述与泛词只参与覆盖/排序」），但召回位次不许下沉。
+    const rankBefore = before.findIndex((name) => item.expected.includes(name));
+    const rankAfter = after.findIndex((name) => item.expected.includes(name));
+    if (rankBefore !== rankAfter) {
+      rankDrift.push(`「${item.query}」rank ${rankBefore} → ${rankAfter}`);
+    }
+    if (JSON.stringify(before) !== JSON.stringify(after)) drifted += 1;
+  }
+  assert.deepEqual(setDrift, [], `schema 泛词改变了英文命中集：\n${setDrift.slice(0, 5).join("\n")}`);
+  assert.deepEqual(rankDrift, [], `schema 泛词让 expected 位次下沉：\n${rankDrift.join("\n")}`);
+  // 实测：50 条里 6 条出现「同分尾部重排」，expected 全部仍 rank 0；Top1=49、
+  // Top3=50 与无 schema 时一致。若未来重排越出尾部，上一条断言会红。
+  assert.ok(drifted <= 6, `尾部重排条数 ${drifted} 超出本次实测值 6`);
+  // 泛词本身不得刷目录：与无 schema 的命中集完全一致。
+  for (const query of ["path", "format", "content"]) {
+    assert.deepEqual(
+      names(matchEntries(decorated, query)),
+      names(matchEntries(ENTRIES, query)),
+      `泛词「${query}」不得靠 schema 新增命中`,
+    );
+  }
 });
