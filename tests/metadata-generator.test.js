@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { metadataSignature } from "../lib/search-metadata.js";
+import { extractSchemaSearch } from "../lib/schema-search.js";
 import {
   METADATA_SYSTEM,
   buildMetadataPrompt,
@@ -29,9 +30,9 @@ import {
 const NAME = "mcp__weibo__weibo_post_status";
 const DESC = "Post a new status to Weibo.";
 
-/** 构造一个待生成工具：签名由 Task 1 的公开函数计算。 */
-function tool(name = NAME, description = DESC) {
-  return { name, description, signature: metadataSignature(name, description) };
+/** 构造一个待生成工具：签名由 Task 1 的公开函数计算（Task 3 起含 schemaText）。 */
+function tool(name = NAME, description = DESC, schemaText = "") {
+  return { name, description, schemaText, signature: metadataSignature(name, description, schemaText) };
 }
 
 /** 构造一条合法模型输出。 */
@@ -41,6 +42,7 @@ function item(t, overrides = {}) {
     signature: t.signature,
     cnSummary: "发布一条微博。",
     cnKeywords: ["发微博", "发布微博"],
+    enKeywords: ["post weibo status", "publish a weibo update"],
     ...overrides,
   };
 }
@@ -68,7 +70,12 @@ function promptTools(options) {
       continue;
     }
     const description = /^  description: (.*)$/.exec(line);
-    if (description) current.description = description[1];
+    if (description) {
+      current.description = description[1];
+      continue;
+    }
+    const schema = /^  schema: (.*)$/.exec(line);
+    if (schema) current.schemaText = schema[1];
   }
   return tools;
 }
@@ -78,6 +85,7 @@ function outputFor(tools, overrides = {}) {
   return json(tools.map((t, i) => item(t, {
     cnSummary: overrides.summary?.(t, i) ?? `中文摘要：${t.description}`,
     cnKeywords: overrides.keywords?.(t, i) ?? ["发微博", "发布微博"],
+    enKeywords: overrides.english?.(t, i) ?? ["post weibo status", "publish a weibo update"],
   })));
 }
 
@@ -144,8 +152,20 @@ test("parseMetadata 接受代码块外的裸 JSON 数组，按 expected 顺序�
 
   assert.equal(out.length, 2);
   assert.deepEqual(out, [
-    { name: a.name, signature: a.signature, cnSummary: "读取文件。", cnKeywords: ["发微博", "发布微博"] },
-    { name: b.name, signature: b.signature, cnSummary: "发布一条微博。", cnKeywords: ["发微博", "发布微博"] },
+    {
+      name: a.name,
+      signature: a.signature,
+      cnSummary: "读取文件。",
+      cnKeywords: ["发微博", "发布微博"],
+      enKeywords: ["post weibo status", "publish a weibo update"],
+    },
+    {
+      name: b.name,
+      signature: b.signature,
+      cnSummary: "发布一条微博。",
+      cnKeywords: ["发微博", "发布微博"],
+      enKeywords: ["post weibo status", "publish a weibo update"],
+    },
   ]);
   // 输出是新建对象与关键词拷贝，不复用模型返回的引用。
   const raw = [item(a)];
@@ -154,6 +174,9 @@ test("parseMetadata 接受代码块外的裸 JSON 数组，按 expected 顺序�
   assert.notEqual(parsed[0].cnKeywords, raw[0].cnKeywords);
   parsed[0].cnKeywords.push("篡改");
   assert.deepEqual(raw[0].cnKeywords, ["发微博", "发布微博"]);
+  assert.notEqual(parsed[0].enKeywords, raw[0].enKeywords, "英文同义词同样必须拷贝");
+  parsed[0].enKeywords.push("篡改");
+  assert.deepEqual(raw[0].enKeywords, ["post weibo status", "publish a weibo update"]);
 });
 
 test("parseMetadata 接受单个 ```json 代码块内的数组", () => {
@@ -253,11 +276,32 @@ test("parseMetadata 拒绝空/超长/含 NUL/非字符串的摘要", () => {
   }
 });
 
-test("parseMetadata 忽略条目上的多余字段，输出只含四个契约字段", () => {
+test("parseMetadata 拒绝缺少 enKeywords 或英文同义词非法的条目（整批丢弃）", () => {
   const a = tool();
-  const out = parseMetadata(json([{ ...item(a), enKeywords: ["post"], notes: "x" }]), [a]);
+  assert.deepEqual(parseMetadata(json([{ ...item(a), enKeywords: undefined }]), [a]), [], "enKeywords 缺失");
+  const badLists = [
+    "post weibo",                       // 不是数组
+    ["post weibo", 42],                 // 混入非字符串
+    [],                                 // 空数组（模型必须给出有用同义词）
+    ["   "],                            // 空白项
+    ["x".repeat(41)],                   // 超长
+    ["含\0NUL"],                        // NUL
+    Array.from({ length: 33 }, (_, i) => `keyword ${i}`), // 超量
+  ];
+  for (const enKeywords of badLists) {
+    assert.deepEqual(
+      parseMetadata(json([item(a, { enKeywords })]), [a]),
+      [],
+      `英文同义词 ${JSON.stringify(enKeywords).slice(0, 40)}`,
+    );
+  }
+});
+
+test("parseMetadata 忽略条目上的多余字段，输出只含五个契约字段", () => {
+  const a = tool();
+  const out = parseMetadata(json([{ ...item(a), notes: "x", extra: { deep: true } }]), [a]);
   assert.equal(out.length, 1);
-  assert.deepEqual(Object.keys(out[0]).sort(), ["cnKeywords", "cnSummary", "name", "signature"]);
+  assert.deepEqual(Object.keys(out[0]).sort(), ["cnKeywords", "cnSummary", "enKeywords", "name", "signature"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -279,6 +323,26 @@ test("buildMetadataPrompt 含 name/signature/description，且描述压成单行
   assert.match(prompt, /^- name: tool\.a$/m);
   assert.match(prompt, new RegExp(`^  signature: ${a.signature}$`, "m"));
   assert.match(prompt, /^  description: Read a file\.$/m);
+  assert.doesNotMatch(prompt, /^  schema:/m, "无参数 schema 时不得输出空的 schema 行");
+});
+
+test("buildMetadataPrompt 携带 canonical schemaText（键排序、单行、原样可见）", () => {
+  const schemaText = extractSchemaSearch({
+    properties: {
+      format: { type: "string", title: "Output format", enum: ["pdf", "csv"] },
+      target: { type: "string" },
+    },
+    type: "object",
+  }).text;
+  const a = tool("tool.office_convert", "Convert an office document.", schemaText);
+  const prompt = buildMetadataPrompt([a]);
+  assert.match(
+    prompt,
+    new RegExp(`^  schema: ${schemaText.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}$`, "m"),
+    "提示词必须包含提取器的 canonical schema 文本",
+  );
+  assert.ok(schemaText.includes('"pdf"') && schemaText.includes('"csv"'), "fixture 前置：schema 里有能力值");
+  assert.equal(prompt.split("\n").filter((line) => line.startsWith("  schema: ")).length, 1, "每个工具一行 schema");
 });
 
 test("generateMetadata 使用当前会话路由、内容块数组、低温，并透传 signal/sessionId", async () => {
@@ -309,16 +373,50 @@ test("generateMetadata 使用当前会话路由、内容块数组、低温，并
   assert.equal(options.messages[0].content[0].type, "text");
   assert.match(options.messages[0].content[0].text, new RegExp(a.signature));
   assert.deepEqual(result, [
-    { name: a.name, signature: a.signature, cnSummary: "发布一条微博。", cnKeywords: ["发微博", "发布微博"] },
+    {
+      name: a.name,
+      signature: a.signature,
+      cnSummary: "发布一条微博。",
+      cnKeywords: ["发微博", "发布微博"],
+      enKeywords: ["post weibo status", "publish a weibo update"],
+    },
   ]);
 });
 
-test("METADATA_SYSTEM 要求严格 JSON 数组且只产出中文元数据", () => {
+test("METADATA_SYSTEM 要求严格 JSON 数组并只产出中英双语元数据", () => {
   assert.match(METADATA_SYSTEM, /JSON/);
   assert.match(METADATA_SYSTEM, /cnSummary/);
   assert.match(METADATA_SYSTEM, /cnKeywords/);
+  assert.match(METADATA_SYSTEM, /enKeywords/);
   assert.match(METADATA_SYSTEM, /signature/);
-  assert.doesNotMatch(METADATA_SYSTEM, /enKeywords/);
+  assert.doesNotMatch(METADATA_SYSTEM, /Do not output English keywords/u, "Task 3 起英文同义词是必需输出");
+});
+
+test("METADATA_SYSTEM 要求有用的英文同义词，覆盖跨语言等价表达与 schema 能力词", () => {
+  // 英文查询只能靠 enKeywords 改善召回：模型必须从名称、完整描述与参数 schema
+  // 生成英文说法，并把只在中文里出现的概念翻成英文（如「截图」→ screenshot）。
+  assert.match(METADATA_SYSTEM, /English/u);
+  assert.match(METADATA_SYSTEM, /synonym|equivalent/iu);
+  assert.match(METADATA_SYSTEM, /cross-language|translate|Chinese-only/iu);
+  assert.match(METADATA_SYSTEM, /schema/iu);
+  assert.match(METADATA_SYSTEM, /5 to 10/u);
+});
+
+test("generateMetadata 把 canonical schemaText 送进提示词，并返回英文同义词", async () => {
+  const schemaText = extractSchemaSearch({
+    properties: { format: { type: "string", enum: ["pdf", "csv"] } },
+    type: "object",
+  }).text;
+  const a = tool("tool.office_convert", "Convert an office document.", schemaText);
+  const { llm, calls } = validLlm();
+  const result = await generateMetadata({ ctx: ctxWith(llm), agent: agent(), tools: [a] });
+
+  const prompt = calls[0].messages[0].content[0].text;
+  assert.ok(prompt.includes(schemaText), "模型必须能看到完整 schema 文本（能力词只在 schema 里）");
+  assert.match(prompt, new RegExp(`^  signature: ${a.signature}$`, "m"));
+  assert.equal(result.length, 1);
+  assert.deepEqual(result[0].enKeywords, ["post weibo status", "publish a weibo update"]);
+  assert.equal(result[0].signature, a.signature);
 });
 
 test("审查跟进：METADATA_SYSTEM 必须内置严格输出契约（原样签名回传 + 裸 JSON 数组）", () => {

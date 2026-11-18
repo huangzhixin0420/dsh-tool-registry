@@ -276,6 +276,91 @@ test("非 CJK 查询不读取 cnSummary / cnKeywords（getter 读取即抛错）
 });
 
 // ============================================================
+// Task 3：生成英文同义词（enKeywords）只进非 CJK 匹配
+// ============================================================
+
+const QUBIT_EN = Object.freeze({
+  name: "mcp__vendor__qubit_calibrator",
+  description: "Calibrate a qubit register.",
+  enKeywords: ["quantum entanglement tuning", "qubit coherence alignment"],
+});
+
+test("enKeywords 让纯英文查询召回描述里没有该说法的工具（Task 3 的核心收益）", () => {
+  assert.deepEqual(
+    names(matchEntries([VENDOR], "quantum entanglement")),
+    [],
+    "无英文同义词时该说法必须空命中",
+  );
+  assert.deepEqual(
+    names(matchEntries([QUBIT_EN], "quantum entanglement")),
+    [VENDOR.name],
+    "有当前签名生成的英文同义词即可召回",
+  );
+  assert.deepEqual(
+    names(matchEntries([QUBIT_EN], "QUANTUM ENTANGLEMENT")),
+    [VENDOR.name],
+    "英文同义词与大小写无关",
+  );
+  assert.deepEqual(
+    names(matchEntries([QUBIT_EN], "qubit coherence alignments")),
+    [VENDOR.name],
+    "同义词同样走既有词形归一口径（复数 ≡ 词根）",
+  );
+});
+
+test("enKeywords 命中排在名称命中之后（合成同义词不得盖过实时本地信号）", () => {
+  const entries = [
+    { name: "zz_keyword_only", description: "Unrelated description.", enKeywords: ["quantum entanglement"] },
+    { name: "aa_quantum_tool", description: "Unrelated description." },
+  ];
+  assert.deepEqual(names(matchEntries(entries, "quantum")), ["aa_quantum_tool", "zz_keyword_only"]);
+});
+
+test("CJK 查询绝不读取 enKeywords（getter 抛错也不影响中文召回）", () => {
+  const trapped = { ...DECORATED_WEIBO };
+  Object.defineProperty(trapped, "enKeywords", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw new Error("CJK 路径读取了 enKeywords");
+    },
+  });
+  for (const query of ["发微博", "发布微博", "发布一条微博动态"]) {
+    assert.doesNotThrow(() => matchEntries([trapped], query), "中文路径不得读取 enKeywords");
+    assert.deepEqual(names(matchEntries([trapped], query)), [WEIBO.name], `中文召回不受影响：「${query}」`);
+  }
+});
+
+test("enKeywords 内容不得让中文查询命中（只进非 CJK 匹配）", () => {
+  const entry = {
+    name: "mcp__vendor__qubit_calibrator",
+    description: "Calibrate a qubit register.",
+    enKeywords: ["量子纠缠校准", "量子比特校准"],
+  };
+  for (const query of ["量子纠缠校准", "量子比特校准"]) {
+    assert.deepEqual(names(matchEntries([entry], query)), [], `中文查询「${query}」不得消费 enKeywords`);
+  }
+});
+
+test("非法 enKeywords 安全降级：非数组/全非法项不制造命中，混入非法项只用合法项", () => {
+  const notArray = { name: "t_not_array", description: "Unrelated.", enKeywords: "quantum entanglement" };
+  const allBad = { name: "t_all_bad", description: "Unrelated.", enKeywords: [null, 42, "", "  "] };
+  const mixed = { name: "t_mixed", description: "Unrelated.", enKeywords: ["quantum entanglement", 7] };
+  const thrower = { name: "t_thrower", description: "Unrelated." };
+  Object.defineProperty(thrower, "enKeywords", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw new Error("坏 enKeywords");
+    },
+  });
+
+  assert.deepEqual(names(matchEntries([notArray, allBad, thrower], "quantum entanglement")), []);
+  assert.deepEqual(names(matchEntries([mixed], "quantum entanglement")), ["t_mixed"]);
+  assert.deepEqual(names(matchEntries([thrower], "quantum entanglement")), [], "抛错字段降级为空，不得让搜索失败");
+});
+
+// ============================================================
 // Step 5：真实 tool_search 接入可选协调器
 // ============================================================
 
