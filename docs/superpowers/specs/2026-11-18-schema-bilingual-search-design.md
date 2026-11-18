@@ -28,7 +28,7 @@
 
 ## 数据与接口
 
-新增 `lib/schema-search.js`，导出 `extractSchemaSearch(parameters)`，返回 `{ text, anchors, valueAnchors }`：`text` 是键排序、空白规范化且有节点/深度/字符上限的检索文本；`anchors` 是属性名、title、enum、const、examples 中的高精度词；`valueAnchors` 只保留 title/enum/const/examples 的**值**，供独立准入使用。与同一 schema 中任意属性名同名的值不进入 `valueAnchors`（真实 MCP schema 常写 `format: { title: "Format" }`，这种标签不具专指性）。递归遍历使用环检测，只读取本地数据，不解析远程引用；非法或超限内容截断/降级，不让目录搜索失败。参数 description 进入 `text`，但不直接进入 `anchors`。
+新增 `lib/schema-search.js`，导出 `extractSchemaSearch(parameters)`，返回 `{ text, anchors, valueAnchors }`：`text` 是键排序、空白规范化且有节点/深度/字符上限的检索文本；`anchors` 是属性名、title、enum、const、examples 中的高精度词；`valueAnchors` 只保留 title/enum/const/examples 的**值**，供独立准入使用。与同一 schema 中任意属性名同名的 **title 值**不进入 `valueAnchors`（真实 MCP schema 常写 `format: { title: "Format" }`，这种标签不具专指性）；`enum` / `const` / `examples` 的值是真实能力值，即使与兄弟属性名同名也必须保留并可独立召回（布尔 flag 与 `format` enum 并存是常见 MCP 写法）。递归遍历使用环检测，只读取本地数据，不解析远程引用；非法或超限内容截断/降级，不让目录搜索失败。参数 description 进入 `text`，但不直接进入 `anchors`。
 
 `ShadowRegistry.catalogTools()` 的 Map 值由描述字符串升级为 `{ description, schemaText, schemaAnchors, schemaValueAnchors }`；名称键、reserved 过滤和 `managedNames()` 不变。`tool_search.execute` 把四个字段带进内部条目，并按查询语言只装饰对应生成字段（中文 `cnSummary/cnKeywords`、非 CJK 非空 `enKeywords`、空查询不装饰），输出 hits 仍只有 `name/description/activated`。
 
