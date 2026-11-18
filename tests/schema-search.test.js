@@ -100,6 +100,33 @@ test("title / const / examples 进入 anchors", () => {
   assert.deepEqual(extractSchemaSearch(parameters).anchors, ["high", "max", "quality", "ultra"]);
 });
 
+test("参数名恰为 title/enum/const/examples/properties 时按参数名处理，不套用关键字规则", () => {
+  const parameters = {
+    type: "object",
+    properties: {
+      title: { type: "string", description: "输出文件格式" },
+      enum: { type: "string", description: "枚举说明" },
+      const: { type: "string" },
+      examples: { type: "array", items: { type: "string" } },
+      properties: { type: "object", properties: { inner: { type: "string" } } },
+    },
+  };
+  assert.deepEqual(
+    extractSchemaSearch(parameters).anchors,
+    ["const", "enum", "examples", "inner", "properties", "title"],
+  );
+});
+
+test("examples 嵌套对象里的 description 不进入 anchors", () => {
+  const parameters = {
+    type: "object",
+    properties: {
+      q: { examples: [{ description: "secret example note", label: "visible" }] },
+    },
+  };
+  assert.deepEqual(extractSchemaSearch(parameters).anchors, ["q", "visible"]);
+});
+
 test("环引用写入 [cycle] 占位，不递归、不抛错", () => {
   const parameters = { type: "object", properties: { self: {} } };
   parameters.properties.self = parameters;
