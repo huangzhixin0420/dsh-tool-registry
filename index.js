@@ -65,9 +65,10 @@
  * 英文检索口径更正（0.2.2）：0.2.1 对英文只做**整段子串**匹配，50 条英文自然语言
  * 查询实测仅召回 5 条（`natural` 组 0/18），`read file` 都搜不到 `read`（report §10）。
  * 0.2.2 改为按词匹配 + 词形归一 + 相关性排序，同一 50 条实测 50/50
- * （`tests/search-english.test.js`）。英文路径不受中文词表或生成元数据影响，
- * 命中集与顺序逐字不变；含汉字的查询保留旧本地命中，生成词表就绪后允许新增
- * 命中与确定性重排（中文 40/40、holdout 47/47 的期望命中不回退）。
+ * （`tests/search-english.test.js`）。英文路径不受中文词表与中文生成元数据影响：
+ * 这两者接入前后命中集与顺序逐字不变；当前签名的 `enKeywords` 只新增命中或
+ * 确定性重排，绝不删除本地命中。含汉字的查询保留旧本地命中，中文生成词表
+ * 就绪后允许新增命中与确定性重排（中文 40/40、holdout 47/47 的期望命中不回退）。
  *
  * 激活策略（0.2.3）：`tool_search` / `tool_activate` 的 **description** 明确要求
  * 「只在缺能力时搜索、只激活最小必要集、不预激活、不叠加重叠工具、bash 足够时
@@ -201,8 +202,9 @@ function decorateEntries(entries, resolved, fields, logger) {
 export const Config = z.object({
   /** 是否启用按需加载。 */
   enabled: z.boolean().default(false).volatile(),
-  /** 是否后台生成并缓存中文检索元数据；默认开启。关闭后完全本地：连
-   * dshHomePath()、缓存读写与 LLM 后台任务都不访问；开启时搜索热路径仍零等待。 */
+  /** 是否后台生成并缓存双语检索元数据（中文 `cnSummary`/`cnKeywords` 与英文
+   * `enKeywords`）；默认开启。关闭后完全本地：连 dshHomePath()、缓存读写与 LLM
+   * 后台任务都不访问；开启时搜索热路径仍零等待。 */
   autoMetadata: z.boolean().default(true).volatile(),
 });
 
@@ -228,11 +230,11 @@ export function installOnAgent(ctx, config, options = {}) {
     ? (entries) => {
       try {
         const resolved = metadataCoordinator.resolveEntries(entries, { ctx, agent: options.agent });
-        // 协调器故障/非法返回不得让搜索失败。这里不读取 cn* 字段：非 CJK 分支
-        // 完全忽略 resolved，CJK 分支再按位置与名字提取中文字段。
+        // 协调器故障/非法返回不得让搜索失败。这里不读取任何元数据字段：CJK
+        // 分支只取 cn*，非 CJK 非空查询只取 enKeywords，空查询不装饰。
         return Array.isArray(resolved) && resolved.length === entries.length ? resolved : entries;
       } catch (error) {
-        ctx.logger?.warn?.(`dsh-tool-registry: 中文元数据协调失败，已降级为实时本地检索：${error?.message ?? String(error)}`);
+        ctx.logger?.warn?.(`dsh-tool-registry: 元数据协调失败，已降级为实时本地检索：${error?.message ?? String(error)}`);
         return entries;
       }
     }
@@ -338,6 +340,8 @@ export function installOnAgent(ctx, config, options = {}) {
       // 按名称稳定排序；协调器只同步装饰已有条目，不决定工具存在。全程不 await 模型。
       // 条目内部携带 schema 检索字段：能力词（pdf/csv/screenshot）常只写在参数
       // schema 里，公开 hits 仍只有 name/description/activated，schema 绝不外泄。
+      // `schemaAnchors` 只是「属性名 + 关键字值」的合并锚点传输契约；独立准入只
+      // 消费 `schemaValueAnchors`（仅 title/enum/const/examples 的值）。
       const live = shadows.catalogTools();
       const entries = [...live.entries()]
         .map(([entryName, info]) => ({

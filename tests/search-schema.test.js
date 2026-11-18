@@ -107,7 +107,7 @@ const WEB_FETCH = entry("web_fetch", "Fetch a URL and return it as text.", {
   properties: { url: { type: "string" }, format: { type: "string", enum: ["text", "html"] } },
 });
 
-/** 8 条工具的实时目录：`path`(6) / `format`(3) / `content`(2) 是泛词，`pdf` 只属一条。 */
+/** 7 条工具的实时目录：`path`(6) / `format`(3) / `content`(2) 是泛词，`pdf` 只属一条。 */
 const DIRECTORY = [OFFICE_CONVERT, READ, WRITE, EDIT, PDF_MERGE, IMAGE_RESIZE, WEB_FETCH];
 
 // ============================================================
@@ -275,6 +275,28 @@ test("enum 能力值与兄弟属性名同名时仍可独立召回", () => {
     [],
     "布尔属性名自身仍不得独立召回",
   );
+});
+
+test("大量 examples 不得挤掉 enum 能力值：真实 matcher 仍召回 pdf/csv", () => {
+  const samples = Array.from({ length: 200 }, (_, index) => `aaa_sample_${index}`);
+  const docs = entry("docs_convert", "Process a document.", {
+    type: "object",
+    properties: {
+      samples: { type: "array", examples: samples },
+      zzz_format: { type: "string", enum: ["pdf", "csv"] },
+    },
+  });
+  const plainRead = entry("read", "Read a UTF-8 text file and return line-numbered output.", {
+    type: "object",
+    properties: { path: { type: "string" } },
+  });
+  for (const query of ["pdf", "csv"]) {
+    assert.deepEqual(
+      names(matchEntries([docs, plainRead], query)),
+      ["docs_convert"],
+      `「${query}」必须召回 docs_convert（examples 不得挤掉 enum 能力值）`,
+    );
+  }
 });
 
 test("纯布尔属性名没有值锚点，不独立召回（已接受的漏召回边界）", () => {

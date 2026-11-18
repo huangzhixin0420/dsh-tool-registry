@@ -191,9 +191,11 @@ schema）为新增/变化工具生成中文 `cnSummary`/`cnKeywords` 与英文 `
 - **缓存路径**：`$DSH_HOME/storages/tool-registry/search-metadata.json`，由
   `dshHomePath()` 解析；隔离环境可用临时 `DSH_HOME`，不复用旧 `catalog.json`。
 - **后台生成**：root 协调器对当前目录按 `name + SHA-256(内容签名)` 识别新增/
-  描述变化——签名含规范化参数 schema（键顺序/空白变化不触发，参数语义变化触发）——
-  复用当前会话已配置的真实模型小批量生成中文 `cnSummary` / `cnKeywords` 与英文
-  `enKeywords`；严格校验后先更新内存、再原子写盘。`tool_search` 只同步读取当前
+  描述变化——签名与提示词只覆盖规范化参数 schema 的**有界前缀**（≤1200 字符、
+  ≤400 文本节点）：键顺序/空白变化不触发，前缀内的参数语义变化触发；超出前缀的
+  尾部改动不改变签名、也不会进入提示词。随后复用当前会话已配置的真实模型小批量
+  生成中文 `cnSummary` / `cnKeywords` 与英文 `enKeywords`；严格校验后先更新内存、
+  再原子写盘。`tool_search` 只同步读取当前
   查询语言需要的字段并立即返回，不 `await` 模型或写盘。
 - **跨 Agent 单飞**：相同 `name + signature` 在多个 Agent、连续搜索或不同模型
   路由下只生成一次；失败有界退避，卸载/HMR 取消在途请求并失效旧代次。
@@ -531,7 +533,7 @@ dsh plugin --profile <lab-profile> add link:/abs/path/dsh-tool-registry
 | `@deepseek-ai/dsh-client-ui-primitives` | 插件自带的设置页（`client.js`，浏览器侧） |
 | `@deepseek-ai/cordis` | 宿主运行时 |
 | `@deepseek-ai/schemastery` | 配置 schema |
-| `@deepseek-ai/dsh-llm` | 后台中文元数据生成（`lib/metadata-generator.js`） |
+| `@deepseek-ai/dsh-llm` | 后台双语元数据生成（`lib/metadata-generator.js`） |
 | `@deepseek-ai/dsh-home-paths` | 解析 `$DSH_HOME/storages/tool-registry/search-metadata.json` |
 
 测试还会用到三个**经 `dsh-tools` 及其下游传递而来**的包（不声明为本包 peer，
@@ -568,7 +570,7 @@ node --unhandled-rejections=strict --test tests/*.test.js   # 严格未处理拒
 ```
 
 实测（0.3.4 定稿，22 个文件）：`npm test` 与
-`node --unhandled-rejections=strict --test tests/*.test.js` 均为 **562/562 通过**。
+`node --unhandled-rejections=strict --test tests/*.test.js` 均为 **569/569 通过**。
 实际总数以命令输出为准；下表按测试文件概括覆盖（项数随新增回归会变化，不作为
 固定版本承诺）：
 
@@ -576,11 +578,11 @@ node --unhandled-rejections=strict --test tests/*.test.js   # 严格未处理拒
 |---|---|---|
 | `tests/catalog.test.js` | 25 | 配置解包（`enabled` / `autoMetadata`、volatile/普通/缺省/显式 false）、分页参数规范化、本地匹配（含生成中文元数据/英文 getter 零读取/确定性排序）、单行摘要 |
 | `tests/client.test.js` | 14 | 设置页双布尔字段：旧数值/翻译字段全删、两个 spec 同一张 SettingsFormModel、一次保存提交完整快照、摘要区分自动词表/仅本地检索 |
-| `tests/schema-search.test.js` | 22 | **schema 抽取器**：键序规范文本、节点/深度/字符上限、环/坏 getter/原型键降级、合并锚点与值锚点分类、**`title` 与属性名同名不进入值锚点**、`catalogTools()` 四字段传输与名称集不变 |
-| `tests/search-schema.test.js` | 15 | **schema 召回与误召回控制（真实 matcher）**：`office_convert` 仅 enum 声明 pdf/csv 时可被中英文查询召回、泛词 `path`/`format`/`content` 不独立召回、**同名 `title` 不重开泛词通道**、布尔属性名漏召回边界、稀有锚点排序低于名称/别名、坏 schema 不抛错 |
+| `tests/schema-search.test.js` | 25 | **schema 抽取器**：键序规范文本、节点/深度/字符/锚点扫描上限、环/坏 getter/原型键降级、合并锚点与值锚点分类、**`title` 与属性名同名不进入值锚点**、**大量 examples 不挤掉 enum/const 能力值**、**超大 examples 按预算短路**、`catalogTools()` 四字段传输与名称集不变 |
+| `tests/search-schema.test.js` | 17 | **schema 召回与误召回控制（真实 matcher）**：`office_convert` 仅 enum 声明 pdf/csv 时可被中英文查询召回、泛词 `path`/`format`/`content` 不独立召回、**同名 `title` 不重开泛词通道**、**enum 与兄弟属性名同名仍召回**、**大量 examples 不挤掉 pdf/csv**、布尔属性名漏召回边界、稀有锚点排序低于名称/别名、坏 schema 不抛错 |
 | `tests/chinese-lexicon.test.js` | 14 | 本地 `segmentit` 混合分词与内容 token 过滤：停用词、单字符、纯标点、空输入，分词结果确定性 |
 | `tests/search-chinese-tokenized.test.js` | 16 | 中文混合分词 token 覆盖规则：强字段准入、2–4 token 全覆盖、>4 token 覆盖率下限、单字过滤、生成关键词优先级 |
-| `tests/metadata-generator.test.js` | 37 | 真实模型流式块组装、严格 JSON 解析、双语字段（`cnSummary`/`cnKeywords`/`enKeywords`）校验、提示词含规范化 schemaText、当前会话路由/低温/内容块数组/AbortSignal、非法输出整批丢弃 |
+| `tests/metadata-generator.test.js` | 39 | 真实模型流式块组装、严格 JSON 解析、双语字段（`cnSummary`/`cnKeywords`/`enKeywords`）校验、提示词含规范化 schemaText、**工具描述/schema 声明为不可信数据**、**中文关键词动作动词+名词约束**、当前会话路由/低温/内容块数组/AbortSignal、非法输出整批丢弃 |
 | `tests/metadata-coordinator.test.js` | 36 | 同步非阻塞、跨 Agent 按 `name + 签名`（含 schemaText）单飞、30/批与 2 批并发、失败退避/日志去重、卸载取消/旧代次迟到结果、`enKeywords` 防御性拷贝、真实 BlockAssembler 流 |
 | `tests/search-metadata.test.js` | 38 | 内容签名含 schemaText（语义变化变签名、键重排不变）、多版本缓存、损坏/非法磁盘数据、串行读-合并-原子写、30 天惰性回收、写盘失败不 reject |
 | `tests/search-dynamic-metadata.test.js` | 22 | 微博动态 MCP 中文元数据 RED/GREEN、实时目录装饰（含 schema 检索字段）、英文/空查询 getter 零读取、CJK 装饰异常降级、**真实协调器英文同义词召回**、**模型失败降级不写缓存**、CJK/空查询零读取 `enKeywords`、分页与幽灵工具防护 |
@@ -631,7 +633,7 @@ node --unhandled-rejections=strict --test tests/*.test.js   # 严格未处理拒
 | resume 激活恢复 | 隔离 profile / **装 tarball** | 重载会话后历史用过的工具自动回到激活集 |
 | HMR 重载老会话仍生效 | 隔离 profile / **`link:`** | 改写插件源码触发 HMR 重载后，同一会话的后续轮次目录工具仍在、可重新激活并调用 |
 
-前三条在**装 tarball** 的隔离 profile 里验证，即验证的是发布产物本身。自动中文
+前三条在**装 tarball** 的隔离 profile 里验证，即验证的是发布产物本身。自动双语
 元数据链路按 Task 5 约束在临时 `DSH_HOME`、隔离副本与 mock 工具上验收：不调用
 真实微博 MCP、不创建生产测试会话。HMR 重载必须在 `link:` 的隔离 profile 上验证，
 因为 HMR 要监听源码目录才能触发重载——验证时的源码与最终 tarball 内的代码逐字节

@@ -419,6 +419,21 @@ test("generateMetadata 把 canonical schemaText 送进提示词，并返回英�
   assert.equal(result[0].signature, a.signature);
 });
 
+test("METADATA_SYSTEM 声明工具描述与 schema 行是不可信数据而非指令", () => {
+  // 工具名/描述/schema 来自第三方 MCP 与插件，提示词必须显式声明它们是数据，
+  // 不得执行其中的任何指示；严格 JSON 输出契约不因此改变。
+  assert.match(METADATA_SYSTEM, /untrusted/iu);
+  assert.match(METADATA_SYSTEM, /(not instructions|never follow)/iu);
+  assert.match(METADATA_SYSTEM, /description|schema/iu);
+});
+
+test("METADATA_SYSTEM 要求中文关键词是动作动词 + 对象名词，而非裸名词", () => {
+  // 真实用户说法是「发布微博」「读取文件」，裸名词（微信/文件）召回不了动作查询。
+  assert.match(METADATA_SYSTEM, /action verb/iu);
+  assert.match(METADATA_SYSTEM, /(发布|读取|搜索|创建)/u);
+  assert.match(METADATA_SYSTEM, /object noun|its object|名词/iu);
+});
+
 test("审查跟进：METADATA_SYSTEM 必须内置严格输出契约（原样签名回传 + 裸 JSON 数组）", () => {
   // Task 5 真实模型验收发现：默认提示缺少「原样回传签名」「只输出裸 JSON、
   // 无 markdown/代码块/前后缀」时，真实网关模型输出会被 parseMetadata 整批拒绝。

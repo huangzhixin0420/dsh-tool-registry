@@ -163,6 +163,59 @@ test("enum/const/examples 的值与兄弟属性名同名时必须保留在 value
   );
 });
 
+test("大量字典序靠前的 examples 不得挤掉 enum/const 的能力值", () => {
+  // `aaa_samples.examples` 字典序靠前、数量多；`zzz_format.enum` / `zzz_mode.const`
+  // 排在后面。候选容量按来源分级、enum/const 优先，能力值必须一条不丢。
+  const samples = Array.from({ length: 200 }, (_, index) => `aaa_sample_${index}`);
+  const { anchors, valueAnchors } = extractSchemaSearch({
+    type: "object",
+    properties: {
+      samples: { type: "array", examples: samples },
+      zzz_format: { type: "string", enum: ["pdf", "csv"] },
+      zzz_mode: { const: "screenshot" },
+    },
+  });
+  for (const value of ["pdf", "csv", "screenshot"]) {
+    assert.ok(
+      valueAnchors.includes(value),
+      `valueAnchors 必须保留能力值 ${value}，实际=${JSON.stringify(valueAnchors)}`,
+    );
+    assert.ok(anchors.includes(value), `anchors 必须保留能力值 ${value}`);
+  }
+  assert.ok(valueAnchors.length <= 64, "值锚点输出必须仍有界");
+  assert.ok(anchors.length <= 64, "合并锚点输出必须仍有界");
+  assert.deepEqual(valueAnchors, [...valueAnchors].sort(), "输出必须确定（字典序）");
+});
+
+test("锚点扫描预算：超大 examples 在预算内短路，且不丢更靠后的 enum 值", () => {
+  let reads = 0;
+  const TOTAL = 5000;
+  const samples = [];
+  for (let index = 0; index < TOTAL; index += 1) {
+    Object.defineProperty(samples, index, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        reads += 1;
+        return `sample_value_${index}`;
+      },
+    });
+  }
+  const result = extractSchemaSearch({
+    type: "object",
+    properties: {
+      aaa_samples: { type: "array", examples: samples },
+      zzz_format: { type: "string", enum: ["pdf"] },
+    },
+  });
+  // 不靠墙钟：用「实际读取元素次数」观测扫描预算是否短路。
+  assert.ok(reads < TOTAL / 2, `扫描必须有界并短路，实际读取 ${reads}/${TOTAL}`);
+  assert.ok(
+    result.valueAnchors.includes("pdf"),
+    `预算耗尽不得丢弃更靠后的 enum 值，实际=${JSON.stringify(result.valueAnchors)}`,
+  );
+});
+
 test("参数名与关键字同名时 valueAnchors 仍为空（属性名不是能力值）", () => {
   const parameters = {
     type: "object",
