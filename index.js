@@ -62,7 +62,7 @@
  * 只激活 bash」，末页 footer 保留一句同义短提醒。**只改提示文本，不改检索与激活
  * 逻辑**——不注入系统提示，准入/分页/排序行为与 0.2.2 完全一致。
  *
- * 源码核实（DSH 0.2.2-rc.3.unified.1）：
+ * 源码核实（定制 core 0.2.2-rc.3.unified.1 与 0.2.2-rc.5.unified.1，两版接口一致）：
  * - `catalog(scope)` 返回近者覆盖后的注册全集；`restrict({ includeOwn: true })`
  *   同时过滤继承层与 own 层，而 `view()` 仍是可见性与执行的唯一准入源；
  * - 步首顺序是 `tools.resolve()` → `systemPrompt.assemble({toolSet})`，`resolve()`
@@ -70,6 +70,11 @@
  *   所以准入刷新后，下一步的模型可见集随之更新；
  * - `describe()` 无需裁剪：`executor.describe(this.definitions(scope, toolSet))`
  *   拿到的已是 admitted 集合（`dsh-tools/lib/index.js:418-424`）。
+ *
+ * 官方 core 兜底：`apply()` 在启用后立刻探测 `ctx.tools.catalog` 与
+ * `ctx.tools.restrict`（见 {@link assertUnifiedCore}），缺失时直接抛出可读错误。
+ * 否则官方 core 上要么在首个会话 `TypeError`，要么 `includeOwn` 被静默忽略、
+ * own 层工具漏出准入——后者没有任何报错，最危险。
  *
  * 生命周期坑：
  * - 网关必须建在 **agent scope**；root 视图不受影响；
@@ -445,6 +450,31 @@ export function installOnAgent(ctx, config, options = {}) {
 const gateways = new WeakMap();
 
 /**
+ * 启动能力守卫：确认运行时 core 提供统一准入扩展。
+ *
+ * 只探测能力表面，不比对版本号——定制 core 的 `0.2.2-rc.3.unified.*` 与
+ * `0.2.2-rc.5.unified.*` 都提供同一对接口，而官方 core 两者都没有：
+ * 官方 core 没有 `catalog()`；`restrict()` 存在但不认 `includeOwn`，会静默
+ * 只门控继承层，own 层的 Team/MCP 工具直接漏出准入。
+ *
+ * 注意调用点在 `enabled` 判定之后：插件停用时保持完全惰性，不因宿主 core
+ * 是官方版本而让 profile 起不来。
+ *
+ * @param {object|undefined} tools - `ctx.tools` 服务。
+ * @returns {void}
+ * @throws {Error} 缺少定制 core 扩展时抛出。
+ */
+function assertUnifiedCore(tools) {
+  if (typeof tools?.catalog === "function" && typeof tools?.restrict === "function") return;
+  throw new Error(
+    "dsh-tool-registry 需要定制 core @deepseek-ai/dsh-tools（提供 tools.catalog(scope) 与 " +
+      "restrict({ allow, includeOwn: true })），版本不低于 0.2.2-rc.3.unified.1；" +
+      "当前运行时缺少这些扩展，是官方 core。请改用 0.2.2-rc.3.unified.1 或 " +
+      "0.2.2-rc.5.unified.1 定制 core，或停用本插件。",
+  );
+}
+
+/**
  * 插件入口。
  *
  * 生命周期契约（对应 dsh-agent 的真实时序）：
@@ -465,6 +495,7 @@ const gateways = new WeakMap();
 export function apply(ctx, config) {
   const settings = readConfig(config);
   if (!settings.enabled) return;
+  assertUnifiedCore(ctx.tools);
   // 仅启用且 autoMetadata 开启时构造本实例的缓存与协调器。false 时连
   // dshHomePath() 都不调用，因此也没有缓存读写与 LLM 后台任务。
   const metadataRuntime = settings.autoMetadata ? createMetadataRuntime(ctx) : undefined;
