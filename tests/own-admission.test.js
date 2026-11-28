@@ -2,7 +2,8 @@
  * 统一工具准入回归测试：普通内置、MCP、Team 及其他 Agent own 层工具全部经
  * `tool_search` 检索、`tool_activate` 激活后才进入模型 schema 与执行准入。
  *
- * 运行时使用 Task 1 定制的 `@deepseek-ai/dsh-tools@0.2.2-rc.3.unified.1`：
+ * 运行时使用定制 `@deepseek-ai/dsh-tools`：`0.2.2-rc.3.unified.1` 或
+ * `0.2.2-rc.5.unified.1`（两版接口一致）。
  * `catalog()` 是近者覆盖后的注册全集，`restrict({ allow, includeOwn: true })`
  * 同时管理 own 与继承层；可见性、执行仍由核心 `view()` 决定。
  */
@@ -550,7 +551,11 @@ test("定制 core 版本与公共 catalog 接口在副本运行时可用", async
   const { realpathSync } = await import("node:fs");
   const pkgPath = require.resolve("@deepseek-ai/dsh-tools/package.json");
   const pkg = require("@deepseek-ai/dsh-tools/package.json");
-  assert.equal(pkg.version, "0.2.2-rc.3.unified.1");
+  assert.match(
+    pkg.version,
+    /^0\.2\.2-rc\.(3|5)\.unified\.\d+$/,
+    `定制 core 必须是 rc.3/rc.5 unified 基线，实际：${pkg.version}`,
+  );
   assert.equal(typeof ToolsService.prototype.catalog, "function");
   assertIsolatedCorePath(realpathSync(pkgPath));
 });

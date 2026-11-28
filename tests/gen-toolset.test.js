@@ -137,11 +137,11 @@ test("subagent 取 modelSelection: true 分支（web profile 实际配置）", a
   assert.ok(subagent, "buildEntries 必须产出 subagent");
   assert.match(
     subagent.description,
-    /Supply `provider` and `model` together/,
+    /Omit `provider`, `model`, and `reasoning_effort`/,
     "web profile 配了 modelSelection: true，描述必须含 model 选择说明",
   );
   assert.match(subagent.description, /This tool starts an independently managed subagent/);
-  assert.match(subagent.description, /The child reports results with `send_message`/);
+  assert.match(subagent.description, /Use `send_message` to steer it/);
 });
 
 // ============================================================

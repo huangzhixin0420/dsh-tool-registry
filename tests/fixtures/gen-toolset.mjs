@@ -269,23 +269,31 @@ export function selectionDescription(hasRouteDefaults) {
 /**
  * 组装 subagent / subagent_fork 的运行时描述（与插件 `defineTool` 里的表达式同构）。
  *
- * 插件源码（`dsh-tool-subagent/lib/index.js`）：
+ * 0.2.2-rc.5 起这段拼接写在 `defineTool` 的 `description` 表达式里，不再有独立的
+ * 常量名；因此这里直接按出现顺序读取该行字符串字面量：
  * ```
  * wording.description
- * + " This tool starts an independently managed subagent and immediately returns its id. …"
- * + (prepareContinuable ? " The child reports results with `send_message`; …" : " …")
+ * + "<starts>"
+ * + (prepareContinuable ? "<continuable>" : "<notContinuable>")
  * + (modelSelectionEnabled ? selectionDescription : "")
  * + (modelSelectionEnabled && inheritsParentContext ? " Changing the route …" : "")
  * ```
+ * 旧实现把 starts/continuable 写死在提取器里，rc.5 改文案后快照与运行时不符。
  * @param {boolean} inheritsContext - fork 实例为 true。
  * @param {boolean} modelSelection - web profile 的 spawn 实例为 true。
+ * @param {boolean} [continuable] - provider 是否声明 `prepareContinuable`（web 的 spawn 声明了）。
  * @returns {string} 运行时描述。
  */
-export function subagentDescription(inheritsContext, modelSelection) {
+export function subagentDescription(inheritsContext, modelSelection, continuable = true) {
   const wording = providerWording(inheritsContext);
-  const continuable = " The child reports results with `send_message`; use `send_message` to steer it while running or continue its conversation after it finishes.";
-  const starts = " This tool starts an independently managed subagent and immediately returns its id. The runtime notifies you when it finishes.";
-  let text = wording.description + starts + continuable;
+  const source = readSource(SUBA);
+  const anchor = source.indexOf("description: wording.description + ");
+  if (anchor < 0) throw new Error("subagentDescription 定位不到 description 拼接表达式");
+  const segment = source.slice(anchor, source.indexOf("\n", anchor));
+  const literals = [...segment.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((match) => JSON.parse(`"${match[1]}"`));
+  if (literals.length < 3) throw new Error(`subagent 描述拼接只有 ${literals.length} 段字面量，结构已变`);
+  const [starts, whenContinuable, whenNotContinuable] = literals;
+  let text = wording.description + starts + (continuable ? whenContinuable : whenNotContinuable);
   if (modelSelection) {
     text += selectionDescription(false);
     if (inheritsContext) {
