@@ -89,7 +89,7 @@
 
   var AUTO_METADATA_SPEC = {
     field: "autoMetadata",
-    // 兼容旧配置：字段缺省/非法时按设计默认开启自动中文元数据。
+    // 兼容旧配置：字段缺省/非法时按设计默认开启自动双语元数据。
     format: function (value) { return formatBoolean(value, true); },
     parse: function (text) { return parseBoolean(text); }
   };
@@ -101,7 +101,7 @@
    */
   function buildSummary(state) {
     if (!state.enabled) return "已停用，配置保留";
-    return state.autoMetadata ? "已启用，自动中文词表" : "已启用，仅本地检索";
+    return state.autoMetadata ? "已启用，自动双语词表" : "已启用，仅本地检索";
   }
 
   window.__ModuleLoader__.load({
@@ -288,17 +288,17 @@
               })
             }, "hintRow"),
 
-            // 自动中文词表开关：与启用开关共用同一批 staged 编辑，显式保存。
+            // 自动双语词表开关：与启用开关共用同一批 staged 编辑，显式保存。
             jsxs("div", {
               className: "tr-head",
               children: [
                 jsxs("div", {
                   className: "tr-headText",
                   children: [
-                    jsx("div", { className: "tr-title", children: "自动中文词表" }),
+                    jsx("div", { className: "tr-title", children: "自动双语词表" }),
                     jsx("div", {
                       className: "tr-sub",
-                      children: "后台为新增工具生成中文检索词；关闭后不读写缓存、不调用模型，仅用本地目录与内置词表。"
+                      children: "后台为新增工具生成中英文检索词；关闭后不读写缓存、不调用模型，仅用本地目录、内置词表与参数 schema。"
                     })
                   ]
                 }),
@@ -307,7 +307,7 @@
                   role: "switch",
                   className: "tr-switch" + (state.autoMetadata ? "" : " off"),
                   "aria-checked": state.autoMetadata ? "true" : "false",
-                  "aria-label": "自动生成中文检索元数据",
+                  "aria-label": "自动生成中英文检索元数据",
                   "data-tr-auto-metadata": state.autoMetadata ? "on" : "off",
                   disabled: formDisabled,
                   onClick: function () { props.setAutoMetadata(!state.autoMetadata); }

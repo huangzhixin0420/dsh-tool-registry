@@ -1,6 +1,6 @@
 # dsh-tool-registry
 
-DSH 工具按需加载：工具默认**不进入模型上下文**，模型通过 `tool_search` 检索目录、`tool_activate` 激活后才可调用。
+DSH 工具按需加载：工具默认**不进入模型上下文**，模型通过 `tool_search` 检索目录、`tool_activate` 激活后才可调用。检索覆盖工具名称、描述、**参数 JSON Schema**（`pdf`/`csv`/`screenshot` 这类只写在参数里的能力）与**中英双语说法**（随包中文词条、内置英文别名、后台生成的双语同义词）。
 
 ## 为什么
 
@@ -81,14 +81,18 @@ agent/created
 
 ### `tool_search`
 
-**搜索热路径零等待**：每次调用都从实时注册全集构造目录条目，绝不 `await`
-模型或缓存写盘；`autoMetadata=false` 时**完全本地**（不读缓存、不写缓存、不调
-LLM）。默认 `autoMetadata=true` 时，后台协调器按 `name + SHA-256 签名` 为新增/
-变化工具生成中文检索词表，跨 Agent 单飞，随后原子写入
+**搜索热路径零等待**：每次调用都从实时注册全集构造目录条目（名称、描述与
+参数 schema），绝不 `await` 模型或缓存写盘；`autoMetadata=false` 时**完全本地**
+（不读缓存、不写缓存、不调 LLM），schema 词法检索照常工作。默认
+`autoMetadata=true` 时，后台协调器按 `name + SHA-256 签名`（签名含规范化参数
+schema）为新增/变化工具生成中文 `cnSummary`/`cnKeywords` 与英文 `enKeywords`，
+跨 Agent 单飞，随后原子写入
 `$DSH_HOME/storages/tool-registry/search-metadata.json`；搜索热路径只同步读取
-已生成的元数据并立即返回，模型/写盘故障均降级，不阻塞目录、激活或会话。检索按查询语言分流：
+**当前查询语言需要**的字段并立即返回，模型/写盘故障均降级，不阻塞目录、激活或
+会话。检索按查询语言分流：
 
-- **含汉字的查询**：名称/英文描述整段子串匹配 + 内置工具的静态中文词条
+- **含汉字的查询**：名称/英文描述整段子串匹配 + 参数 schema（稀有值锚点可独立
+  准入，属性名只参与覆盖/低权重排序，见下）+ 内置工具的静态中文词条
   + 混合分词 token 覆盖召回（本地 `segmentit` 分词；强字段——名称/静态别名/
   动态关键词——至少命中一个查询 token，2–4 个有效 token 要求全覆盖，
   >4 个 token 要求覆盖率 ≥0.6；英文别名/英文与中文描述/摘要只参与覆盖统计、不能单独召回）
@@ -97,8 +101,10 @@ LLM）。默认 `autoMetadata=true` 时，后台协调器按 `name + SHA-256 签
   当前签名 miss 时用同名最近变体的旧词表临时兜底（只增强召回，不改返回字段，
   当前签名始终优先，且兜底不阻止后台继续生成当前签名的新词表）。
 - **不含汉字的查询（0.2.2 起）**：**按词匹配**，容忍插入词与换序，带轻量词形归一
-  （复数 / `-ing` / `-ed`）与确定性相关性排序（`lib/english-lexicon.js`）；**绝不读取
-  `cnSummary` / `cnKeywords`**，生成元数据前后命中集与顺序逐字不变。
+  （复数 / `-ing` / `-ed`）与确定性相关性排序（`lib/english-lexicon.js`），并消费
+  参数 schema 与生成英文同义词 `enKeywords`；**绝不读取 `cnSummary` / `cnKeywords`**，
+  中文元数据接入前后命中集与顺序逐字不变，`enKeywords` 只做召回增强（可新增命中、
+  可确定性重排，但不删除任何本地命中）。
   0.2.1 对英文只做整段子串匹配，实测 50 条英文自然语言查询仅召回 5 条
   （`natural` 组 0/18）——`read file` 都搜不到 `read`；0.2.2 起 50/50
   （Top1 49、Top3 50）。详见 `report.md` §10/§11。
@@ -116,6 +122,25 @@ LLM）。默认 `autoMetadata=true` 时，后台协调器按 `name + SHA-256 签
 > 设计的说法，修复前 27/47（同一 44 条快照口径；review round 1 审查者独立实测 42 条得 28/42，同一
 > 量级），修复后 47/47（Top1=32、Top3=43）。
 
+**参数 schema 检索**：`pdf`/`csv`/`screenshot` 这类能力常常只写在参数 JSON Schema
+里（`format` 的 `enum`、`title`、`const`、`examples`），工具描述里一个字都没有。
+目录因此携带 `schemaText`（规范化 schema 文本）与 `schemaValueAnchors`（只取
+`title`/`enum`/`const`/`examples` 的**值**）：
+
+- **稀有值锚点可独立准入**：锚点在实时目录里只出现在少数工具时才算专指能力词，
+  中英文查询都能靠它召回（中文混合查询里动作词未命中也能补召回）。
+- **属性名与 `schemaText` 只做覆盖/低权重排序**：`path`/`offset`/`limit` 这类通用
+  参数名在小目录里频率也很低，若准入就会被误判成专指词；`title` 与属性名同名
+  （真实 MCP schema 常见写法 `format: { title: "Format" }`）也不进独立准入。
+- **能力只写在布尔属性名里**（`screenshot: { type: "boolean" }`）没有值可锚定，
+  这类漏召回是**已接受的边界**，不引入手工词表（见「已知边界」）。
+- schema 字段绝不拼进公开 `description`，命中的仍是实时条目的原始描述。
+
+**双语生成同义词**：后台模型对 `name + 签名` 同时产出中文 `cnSummary`/`cnKeywords`
+与英文 `enKeywords`。中文查询只消费 `cn*`，英文查询只消费 `enKeywords`，空查询
+不装饰任何生成字段——三条路径互不读取对方的缓存字段，生成元数据只增强召回，
+不决定工具存在、可见性、执行权或输出描述。
+
 按关键词检索工具目录，返回工具名 + 单行摘要：
 
 **使用策略（写在工具描述里，不注入系统提示）**：只在当前任务缺能力时搜索；
@@ -125,7 +150,7 @@ LLM）。默认 `autoMetadata=true` 时，后台协调器按 `name + SHA-256 签
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
-| `query` | string（必填） | 空串、纯空白查询 = **浏览目录**（按名称稳定排序分页）；非空查询按语言分流：**含汉字**走名称/英文描述/内置工具中文词条/已生成中文元数据的确定性匹配；**不含汉字**走按词匹配（词形归一 + 相关性排序，绝不读取中文字段，见「中英文检索的边界」） |
+| `query` | string（必填） | 空串、纯空白查询 = **浏览目录**（按名称稳定排序分页）；非空查询按语言分流：**含汉字**走名称/英文描述/参数 schema/内置工具中文词条/已生成中文元数据的确定性匹配；**不含汉字**走按词匹配（词形归一 + 相关性排序 + 参数 schema + 生成英文同义词，绝不读取中文字段，见「中英文检索的边界」） |
 | `limit` | number | 页大小，合法范围 **1–50**，默认 30；非整数退回默认值 |
 | `offset` | number | 页起点（非负整数，默认 0）；负数/非整数退回 0。用上一页返回的 `nextOffset` 翻页 |
 
@@ -158,36 +183,44 @@ LLM）。默认 `autoMetadata=true` 时，后台协调器按 `name + SHA-256 签
 
 未知名字被忽略并在 `unknown` 里回报，不会静默失败。
 
-### 自动中文元数据与冷启动窗口
+### 自动双语元数据与冷启动窗口
 
-默认 `autoMetadata=true` 时，目录仍是**实时注册全集**；缓存只增强中文检索，
+默认 `autoMetadata=true` 时，目录仍是**实时注册全集**；缓存只增强中英文召回，
 不决定工具是否存在、可见或可执行：
 
 - **缓存路径**：`$DSH_HOME/storages/tool-registry/search-metadata.json`，由
   `dshHomePath()` 解析；隔离环境可用临时 `DSH_HOME`，不复用旧 `catalog.json`。
 - **后台生成**：root 协调器对当前目录按 `name + SHA-256(内容签名)` 识别新增/
-  描述变化，复用当前会话已配置的真实模型小批量生成 `cnSummary` /
-  `cnKeywords`；严格校验后先更新内存、再原子写盘。`tool_search` 只同步读取
-  已生成条目并立即返回，不 `await` 模型或写盘。
+  描述变化——签名与提示词只覆盖规范化参数 schema 的**有界前缀**（≤1200 字符、
+  ≤400 文本节点）：键顺序/空白变化不触发，前缀内的参数语义变化触发；超出前缀的
+  尾部改动不改变签名、也不会进入提示词。随后复用当前会话已配置的真实模型小批量
+  生成中文 `cnSummary` / `cnKeywords` 与英文 `enKeywords`；严格校验后先更新内存、
+  再原子写盘。`tool_search` 只同步读取当前
+  查询语言需要的字段并立即返回，不 `await` 模型或写盘。
 - **跨 Agent 单飞**：相同 `name + signature` 在多个 Agent、连续搜索或不同模型
   路由下只生成一次；失败有界退避，卸载/HMR 取消在途请求并失效旧代次。
-- **英文不变性**：英文与纯 ASCII 查询绝不读取 `cn*` 字段；生成元数据接入前后
+- **路径隔离**：英文与纯 ASCII 查询绝不读取 `cn*` 字段；中文元数据接入前后英文
   命中集、排序和分页逐字相同，已有英文基准/伪随机 ASCII 性质测试守住。
+  反向同理：中文查询绝不读取 `enKeywords`，空查询两条路径都不读。
+- **`enKeywords` 只做召回增强**：当前签名的英文同义词可新增命中、可确定性重排，
+  但绝不删除任何本地命中；字段缺失/非法/抛错等价于没有该字段。
 - **中文冷启动窗口**：新工具首次出现或描述刚变化时，首次搜索可能仍只命中
   名称/英文描述/静态内置别名，后台模型完成后**后续**中文查询才命中生成词表；
   这扇窗口不阻塞搜索、激活或会话，也不改写工具描述与准入。
 - **完全本地开关**：`autoMetadata=false` 时连 `dshHomePath()` 都不调用，不读缓存、
-  不写缓存、不调 LLM；静态中文别名和英文检索仍照常工作。
+  不写缓存、不调 LLM；静态中文别名、英文检索与参数 schema 检索仍照常工作。
 
 ### 中英文检索的边界
 
 目录条目只有英文原描述（固定 160 字符单行）。中文查询除工具名/英文描述子串外，
 还靠**随包的静态词表**（`lib/static-lexicon.js`）、**混合分词 token 覆盖召回**
-（本地 `segmentit` 分词 + 覆盖准入规则，见「含汉字的查询」一节）与**自动生成、
-当前签名匹配的中文元数据**召回：静态词表按内置工具名维护复用别名/关键词，
-动态元数据覆盖内置、MCP、Team 等实时目录新增工具；当前签名 miss 时用同名
-最近变体的旧词表临时兜底（当前签名始终优先）。以上都只决定「是否命中」和
-确定性排序，不进入返回的 `hit`、不改 `description`、不参与准入或激活。
+（本地 `segmentit` 分词 + 覆盖准入规则，见「含汉字的查询」一节）、**参数 schema
+的稀有值锚点**与**自动生成、当前签名匹配的中文元数据**召回：静态词表按内置工具名
+维护复用别名/关键词，动态元数据覆盖内置、MCP、Team 等实时目录新增工具；当前签名
+miss 时用同名最近变体的旧词表临时兜底（当前签名始终优先）。英文查询对称地使用
+名称/描述分词、内置英文别名（`lib/english-lexicon.js`）、参数 schema 与生成
+`enKeywords`。以上都只决定「是否命中」和确定性排序，不进入返回的 `hit`、不改
+`description`、不参与准入或激活。
 
 边界如实记录：
 
@@ -210,13 +243,25 @@ LLM）。默认 `autoMetadata=true` 时，后台协调器按 `name + SHA-256 签
   别名**（`lib/english-lexicon.js`，与中文词表分开，补齐 `google`→`web_search`
   这类词汇差异）。0.2.1 那条「英文命中集合必须与旧整段子串算法逐条相同」的断言
   已作废——它与修复后的设计直接冲突，现在断言的是「词表不增项」这一更强性质。
+- **schema 值锚点只认能力值**：独立准入只来自 `title`/`enum`/`const`/`examples`
+  的**值**，且在实时目录里必须稀有；属性名（`path`/`offset`/`limit`）与
+  `schemaText` 只参与覆盖/低权重排序。与属性名同名的 `title` 值
+  （`format: { title: "Format" }`）同样不独立准入，否则通用参数名会借 title
+  重新打开泛词通道。
+- **布尔属性名没有值锚点 = 已接受的漏召回**：`screenshot: { type: "boolean" }`
+  这类只把能力写在属性名里的 schema 没有可锚定的值，`screenshot` 搜不到该工具；
+  为避免泛词通道不引入手工词表。工具仍可按名称/描述/其它 schema 值检索到。
+- **`enKeywords` 只增强英文召回**：当前签名的生成英文同义词可新增命中或确定性
+  重排，但不删除任何本地命中；字段缺失/非法/抛错等价于没有该字段。中文与空查询
+  绝不读取它。
 - **单字（1 个汉字）查询不参与词条/生成元数据/token 覆盖召回**：一个汉字太
   容易撞上任何工具，宁可不召回；此时仍可用空查询浏览目录，或用英文工具名
   片段检索。
 - **匹配不做完整词干化、不做热路径语义理解**：中文走单向子串 + 混合分词
-  token 覆盖 + 已生成的中文词表，
+  token 覆盖 + 已生成的中文词表 + schema 词法锚点，
   英文只做**轻量**屈折还原（`files`≡`file`、`reading`≡`read`），不引入 Porter
-  stemmer，也不在搜索里调用语义模型。本地匹配无索引；增强词表只读缓存元数据，
+  stemmer，也不在搜索里调用语义模型；schema 只做词法抽取（枚举/标题/常量/示例），
+  不从参数结构推断语义。本地匹配无索引；增强词表只读缓存元数据，
   由后台模型生成（见上节）。召回的是**候选集**，最终选哪一个由调用方模型读描述决定。
 - **宽召回受控**：英文路径用文档频率加权（泛词 `file` 权重低于专指词 `ripgrep`）
   与准入规则（要求名称命中 / 短语命中 / **别名命中** / 多词覆盖过半）限制膨胀。
@@ -244,7 +289,7 @@ LLM）。默认 `autoMetadata=true` 时，后台协调器按 `name + SHA-256 签
 
 `lib/static-lexicon.js` 是纯常量 + 纯函数模块（无 import、不读文件、不调 LLM、
 不写缓存、无计时器）。它只负责内置工具的静态别名；动态工具的中文元数据由后台
-协调器写入独立缓存（见「自动中文元数据与冷启动窗口」）。三条硬约束由测试守住：
+协调器写入独立缓存（见「自动双语元数据与冷启动窗口」）。三条硬约束由测试守住：
 
 1. **每条词条必须含汉字**——纯 ASCII 词条对中文检索零收益，却会污染英文检索
    （见上节）。
@@ -328,24 +373,26 @@ profile 直接 import 开发目录，源码一保存就通过 HMR 作用于线�
 
 **版本纪律**：打包后不得再改包内文件。要改就改源码、升版本号（patch 递增）、重新
 `npm pack`，再重装 tarball——不允许在同版本号下替换已打包的内容。本次发布版本为
-**0.3.4**（适配定制 core `0.2.2-rc.5.unified.1` + 官方 core 启动能力守卫；旧
-`0.2.1`、`0.3.0`、`0.3.1`、`0.3.2`、`0.3.3` tarball 不得覆盖）。
+**0.3.5**（参数 schema 检索 + 中英双语生成同义词，与 rc.5 定制 core 适配、官方
+core 启动能力守卫合流；旧 `0.2.1`、`0.3.0`、`0.3.1`、`0.3.2`、`0.3.3`、`0.3.4`
+tarball 不得覆盖。`0.3.4` 曾于 2026-11-18 以双语检索形态单独实装到 web profile，
+与 main 上的同名 tarball 内容不同；`0.3.5` 起两条线合一）。
 
-**运行根前提**：本插件要求同 release train 的完整 DSH 运行根，0.3.4 起支持两条：
+**运行根前提**：本插件要求同 release train 的完整 DSH 运行根，0.3.5 起支持两条：
 
-| 运行根 | CLI / 官方 bundle / 全部 peer | 定制 core `@deepseek-ai/dsh-tools` | 装 0.3.4 是否需要 `allow-version` |
+| 运行根 | CLI / 官方 bundle / 全部 peer | 定制 core `@deepseek-ai/dsh-tools` | 装 0.3.5 是否需要 `allow-version` |
 |---|---|---|---|
-| rc.3 线 | `0.2.2-rc.3` | `0.2.2-rc.3.unified.1` | **需要**（CLI 版本号低于兼容下限） |
+| rc.3 线 | `0.2.2-rc.3` | `0.2.2-rc.3.unified.1` / `.unified.2`（schema 检索验证基线为 `.unified.2`） | **需要**（CLI 版本号低于兼容下限） |
 | rc.5 线 | `0.2.2-rc.5` | `0.2.2-rc.5.unified.1` | **不需要** |
 
 禁止把定制 core 单独塞进旧 `0.2.2-rc.1` 安装树，也不要把 rc.5 的 core 混进 rc.3
 运行根（反之亦然）。插件 `dsh.compatibility.dsh` 区间保持
-`>=0.2.2-rc.3.unified.1 <0.3.0`：
+`>=0.2.2-rc.3.unified.1 <0.3.0`（本轮不扩大，`.unified.1` 宿主仍可安装）：
 
-- **rc.5 运行根**：CLI `0.2.2-rc.5` 本身落在区间内，安装 `dsh-tool-registry@0.3.4`
+- **rc.5 运行根**：CLI `0.2.2-rc.5` 本身落在区间内，安装 `dsh-tool-registry@0.3.5`
   **免豁免**直装；
 - **rc.3 运行根**：CLI 版本号仍是 `0.2.2-rc.3`，低于下限，安装固定 tarball 前
-  **必须**对 `dsh-tool-registry@0.3.4` + CLI `0.2.2-rc.3` 使用官方 exact
+  **必须**对 `dsh-tool-registry@0.3.5` + CLI `0.2.2-rc.3` 使用官方 exact
   `allow-version` 豁免。
 
 不得放宽 peer、伪造 `engines.dsh` 或全局关闭兼容门。
@@ -354,11 +401,11 @@ profile 直接 import 开发目录，源码一保存就通过 HMR 作用于线�
 
 ```bash
 # 1. 打包（在仓库根目录）。文件名里的版本取自 package.json 的 version 字段
-npm pack                      # 产出 dsh-tool-registry-0.3.4.tgz
+npm pack                      # 产出 dsh-tool-registry-0.3.5.tgz
 
 # 2. 装进 profile（tarball 路径用绝对路径）；运行根为 CLI 0.2.2-rc.5 +
 #    定制 core 0.2.2-rc.5.unified.1，版本区间已满足，不需要 allow-version
-dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.3.4.tgz
+dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.3.5.tgz
 
 #   `dsh plugin add` 会把包名追加进 package.json 的 dsh.profile.bundles；
 #   若没自动追加，手工在 bundles 里加一行 "dsh-tool-registry"。
@@ -374,14 +421,14 @@ dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.3.4.tgz
 
 ```bash
 # 1. 打包（同上）
-npm pack                      # 产出 dsh-tool-registry-0.3.4.tgz
+npm pack                      # 产出 dsh-tool-registry-0.3.5.tgz
 
 # 2. 在隔离 profile 先登记 exact exemption；生产由主代理审查后同样执行
-dsh plugin --profile <profile> allow-version dsh-tool-registry@0.3.4 \
+dsh plugin --profile <profile> allow-version dsh-tool-registry@0.3.5 \
   --dsh-version 0.2.2-rc.3 --accept-risk
 
 # 3. 装进 profile（tarball 路径用绝对路径）
-dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.3.4.tgz
+dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.3.5.tgz
 
 # 4. 在 cordis.patch.yml 里启用（顶层 id 必须带 name）
 - id: tool-registry
@@ -397,7 +444,7 @@ P=~/.dsh/profiles/<profile>
 
 # 1) 依赖必须是 file: 指向 tarball，不能是 link:
 node -p "require('$P/package.json').dependencies['dsh-tool-registry']"
-# 期望：file:/abs/path/dsh-tool-registry-0.3.4.tgz
+# 期望：file:/abs/path/dsh-tool-registry-0.3.5.tgz
 # 反面：link:/Users/<you>/Development/dsh-tool-registry
 
 # 2) 实际安装路径必须在 profile 的 node_modules 里
@@ -407,7 +454,7 @@ readlink -f "$P/node_modules/dsh-tool-registry"
 
 # 3) 装进去的版本应与 tarball 文件名一致
 node -p "require('$P/node_modules/dsh-tool-registry/package.json').version"
-# 期望：0.3.4
+# 期望：0.3.5
 ```
 
 装好 tarball 后**不要再 `pnpm add link:...`**：那会把依赖改回 `link:`，等于撤销本次部署。
@@ -435,12 +482,13 @@ dsh plugin --profile <lab-profile> add link:/abs/path/dsh-tool-registry
 ## 兼容性与限制
 
 - **DSH 版本**：支持两条完整运行根——CLI/官方 bundle/全部 peer 为 `0.2.2-rc.3` +
-  定制 core `0.2.2-rc.3.unified.1`，或 `0.2.2-rc.5` + `0.2.2-rc.5.unified.1`。
-  插件兼容声明仍为 `>=0.2.2-rc.3.unified.1 <0.3.0`：rc.5 运行根直接满足、装
-  `0.3.4` 免豁免；rc.3 运行根需官方 exact `allow-version`。依赖
-  `tools.catalog(scope)`、`tools.restrict({ includeOwn: true })`、`agent.ctx`、
-  `NativeToolExecutor` 导出。
-- **官方 core 启动即报错（0.3.4 起的能力守卫）**：`apply()` 在 `enabled` 判定后
+  定制 core `0.2.2-rc.3.unified.1` / `.unified.2`（schema 检索验证基线为
+  `.unified.2`），或 `0.2.2-rc.5` + `0.2.2-rc.5.unified.1`。插件兼容声明仍为
+  `>=0.2.2-rc.3.unified.1 <0.3.0`（未扩大）：rc.5 运行根直接满足、装 `0.3.5`
+  免豁免；rc.3 运行根需官方 exact `allow-version`。依赖 `tools.catalog(scope)`
+  （unified.2 起投影模型可见字段）、`tools.restrict({ includeOwn: true })`、
+  `agent.ctx`、`NativeToolExecutor` 导出。
+- **官方 core 启动即报错（0.3.5 起的能力守卫）**：`apply()` 在 `enabled` 判定后
   立刻探测 `ctx.tools.catalog` 与 `ctx.tools.restrict`。官方 core 上两者不具备
   （没有 `catalog()`；`restrict()` 不认 `includeOwn`，会静默只门控继承层），
   插件直接抛出可读错误，说明需要 unified 定制 core
@@ -491,6 +539,13 @@ dsh plugin --profile <lab-profile> add link:/abs/path/dsh-tool-registry
   按会话注册的 MCP 工具等）经 `includeOwn: true` 与继承层工具使用同一 allow；同名
   时目录与执行都取近者定义，不再出现「own 层常驻可见」的旧豁免。动态新增的 own
   工具默认隐藏，激活后下一步放行。
+- **schema 召回只认值、不全认属性名**：能力只写在布尔属性名里
+  （`screenshot: { type: "boolean" }`）时没有值锚点，召不回来是**已接受**的
+  漏召回边界；为不打开泛词通道，不引入手工词表。属性名与 `schemaText` 只参与
+  覆盖/低权重排序，`title` 与属性名同名的值也不独立准入。
+- **英文生成同义词有冷启动窗口**：新工具或参数 schema 变化后的第一次英文搜索
+  仍只按本地名称/描述/schema 匹配，后台生成 `enKeywords` 完成后（后续查询）
+  才增强召回；失败或模型不可用只退化为本地匹配，不写成功缓存、不阻断搜索。
 - **动态中文召回有冷启动窗口**：内置工具名有随包静态中文词条
   （`lib/static-lexicon.js`）；MCP/第三方/运行时新增工具在后台模型生成并落盘
   词表前，中文查询仍只按实时英文名称与描述匹配，可改用英文名片段或空查询浏览。
@@ -518,7 +573,7 @@ dsh plugin --profile <lab-profile> add link:/abs/path/dsh-tool-registry
 | `@deepseek-ai/dsh-client-ui-primitives` | 插件自带的设置页（`client.js`，浏览器侧） |
 | `@deepseek-ai/cordis` | 宿主运行时 |
 | `@deepseek-ai/schemastery` | 配置 schema |
-| `@deepseek-ai/dsh-llm` | 后台中文元数据生成（`lib/metadata-generator.js`） |
+| `@deepseek-ai/dsh-llm` | 后台双语元数据生成（`lib/metadata-generator.js`） |
 | `@deepseek-ai/dsh-home-paths` | 解析 `$DSH_HOME/storages/tool-registry/search-metadata.json` |
 
 测试还会用到三个**经 `dsh-tools` 及其下游传递而来**的包（不声明为本包 peer，
@@ -554,30 +609,36 @@ npm test
 node --unhandled-rejections=strict --test tests/*.test.js   # 严格未处理拒绝模式
 ```
 
-实际总数以命令输出为准；Task 5 报告记录本次定稿源码的实测数字。下表按测试文件
-概括覆盖（项数随新增回归会变化，不作为固定版本承诺）：
+实测（0.3.5 定稿，23 个文件）：`npm test` 与
+`node --unhandled-rejections=strict --test tests/*.test.js` 均为 **574/574 通过**。
+实际总数以命令输出为准；下表按测试文件概括覆盖（项数随新增回归会变化，不作为
+固定版本承诺）：
 
 | 文件 | 项数 | 覆盖 |
 |---|---|---|
 | `tests/catalog.test.js` | 25 | 配置解包（`enabled` / `autoMetadata`、volatile/普通/缺省/显式 false）、分页参数规范化、本地匹配（含生成中文元数据/英文 getter 零读取/确定性排序）、单行摘要 |
-| `tests/client.test.js` | 11 | 设置页双布尔字段：旧数值/翻译字段全删、两个 spec 同一张 SettingsFormModel、一次保存提交完整快照、摘要区分自动中文词表/仅本地检索 |
-| `tests/metadata-generator.test.js` | 30 | 真实模型流式块组装、严格 JSON 解析、当前会话路由/低温/内容块数组/AbortSignal、非法输出整批丢弃 |
-| `tests/metadata-coordinator.test.js` | 26 | 同步非阻塞、跨 Agent 按签名单飞、30/批与 2 批并发、失败退避/日志去重、卸载取消/旧代次迟到结果、AbortSignal 与真实 BlockAssembler 流 |
-| `tests/search-metadata.test.js` | 29 | 内容签名、多版本缓存、损坏/非法磁盘数据、串行读-合并-原子写、30 天惰性回收、写盘失败不 reject |
-| `tests/search-dynamic-metadata.test.js` | 13 | 微博动态 MCP 中文元数据 RED/GREEN、实时目录装饰、英文/空查询 getter 零读取、CJK 装饰异常降级、分页与幽灵工具防护 |
+| `tests/client.test.js` | 14 | 设置页双布尔字段：旧数值/翻译字段全删、两个 spec 同一张 SettingsFormModel、一次保存提交完整快照、摘要区分自动词表/仅本地检索 |
+| `tests/schema-search.test.js` | 25 | **schema 抽取器**：键序规范文本、节点/深度/字符/锚点扫描上限、环/坏 getter/原型键降级、合并锚点与值锚点分类、**`title` 与属性名同名不进入值锚点**、**大量 examples 不挤掉 enum/const 能力值**、**超大 examples 按预算短路**、`catalogTools()` 四字段传输与名称集不变 |
+| `tests/search-schema.test.js` | 17 | **schema 召回与误召回控制（真实 matcher）**：`office_convert` 仅 enum 声明 pdf/csv 时可被中英文查询召回、泛词 `path`/`format`/`content` 不独立召回、**同名 `title` 不重开泛词通道**、**enum 与兄弟属性名同名仍召回**、**大量 examples 不挤掉 pdf/csv**、布尔属性名漏召回边界、稀有锚点排序低于名称/别名、坏 schema 不抛错 |
+| `tests/chinese-lexicon.test.js` | 14 | 本地 `segmentit` 混合分词与内容 token 过滤：停用词、单字符、纯标点、空输入，分词结果确定性 |
+| `tests/search-chinese-tokenized.test.js` | 16 | 中文混合分词 token 覆盖规则：强字段准入、2–4 token 全覆盖、>4 token 覆盖率下限、单字过滤、生成关键词优先级 |
+| `tests/metadata-generator.test.js` | 39 | 真实模型流式块组装、严格 JSON 解析、双语字段（`cnSummary`/`cnKeywords`/`enKeywords`）校验、提示词含规范化 schemaText、**工具描述/schema 声明为不可信数据**、**中文关键词动作动词+名词约束**、当前会话路由/低温/内容块数组/AbortSignal、非法输出整批丢弃 |
+| `tests/metadata-coordinator.test.js` | 36 | 同步非阻塞、跨 Agent 按 `name + 签名`（含 schemaText）单飞、30/批与 2 批并发、失败退避/日志去重、卸载取消/旧代次迟到结果、`enKeywords` 防御性拷贝、真实 BlockAssembler 流 |
+| `tests/search-metadata.test.js` | 38 | 内容签名含 schemaText（语义变化变签名、键重排不变）、多版本缓存、损坏/非法磁盘数据、串行读-合并-原子写、30 天惰性回收、写盘失败不 reject |
+| `tests/search-dynamic-metadata.test.js` | 22 | 微博动态 MCP 中文元数据 RED/GREEN、实时目录装饰（含 schema 检索字段）、英文/空查询 getter 零读取、CJK 装饰异常降级、**真实协调器英文同义词召回**、**模型失败降级不写缓存**、CJK/空查询零读取 `enKeywords`、分页与幽灵工具防护 |
 | `tests/lifecycle.test.js` | 18 | 补装/重复 apply/HMR/安装失败回退；`autoMetadata=false` 缓存/路径/LLM 抛错桩零访问；true 路径协调器接线、dispose、fail-open、缺 llm 启动 |
-| `tests/gen-toolset.test.js` | 10 | **目录快照提取器**：模板字面量按 ES 语义反转义（`\``、`\${`、`\\` 不截断）、分支按 web profile 实际配置选、**快照与运行时 `definition.description` 逐字一致**、无转义残留、无未替换插值残留、glob 采样分支按 profile 选定 |
-| `tests/catalog-baseline.test.js` | 54 | 40 条中文查询**逐条走真实 `matchEntries`** 断言 expected 命中（40 条逐条 + 汇总命中率）+ fixture/目录快照数据完整性 + **中文词表对英文查询贡献恒为 0** |
-| `tests/search-english.test.js` | 69 | **英文召回基准（0.2.2 新增）**：50 条英文自然语言查询逐条断言召回 + 50/50 汇总 + Top3 ≥ 45 + 四组各自满分 + 插入词/换序/词形容忍 + 宽召回受控（命中集上限、expected 进 Top3、`view file` 不以 `present` 为主）+ 确定性（重复调用一致、逆序输入同结果）+ 动态工具按实时描述召回 + **C1 回归（别名准入：`run the test suite` 不空、`stop/halt the assistant` 长句不空）** + CJK 与 0.2.1 旧算法逐条逐字等价 |
-| `tests/search-english-invariance.test.js` | 7 | **词表无关性（性质测试）**：词条必须含汉字；含 CJK 查询靠词表召回（探针有效性对照）；审查 6 个反例 + 批量英文/大小写/标点 + 400 条确定性伪随机 ASCII 在有/无中文词表下命中集逐字相同；名称精确查询不连坐；无命中串恒空 |
-| `tests/search-holdout.test.js` | 51 | **独立 holdout 泛化**：47 条未参与词表设计的说法逐条断言命中 + 汇总下界 + holdout 不复用 40 条基准 + 词条 ≠ 任何 holdout 整句 |
-| `tests/static-lexicon.test.js` | 14 | 静态词表边界：每条词条必须含汉字、词条不等于任何完整查询、只覆盖内置名、**键集与真实工具面双向一致（缺键/多键都变红）**、**原型链安全（constructor/__proto__/toString 不抛错）**、运行时纯净（无 fs/LLM/缓存/计时器/import）、动态工具不被误召、不改 description |
+| `tests/gen-toolset.test.js` | 10 | **目录快照提取器**：模板字面量按 ES 语义反转义、分支按 web profile 实际配置选、**快照与运行时 `definition.description` 逐字一致**、无转义残留、无未替换插值残留、glob 采样分支按 profile 选定 |
+| `tests/catalog-baseline.test.js` | 56 | 40 条中文查询**逐条走真实 `matchEntries`** 断言 expected 命中（40 条逐条 + 汇总命中率）+ fixture/目录快照数据完整性 + **中文词表对英文查询贡献恒为 0** |
+| `tests/search-english.test.js` | 72 | **英文召回基准**：50 条英文自然语言查询逐条断言召回 + 50/50 汇总 + Top3 ≥ 45 + 四组各自满分 + 插入词/换序/词形容忍 + 宽召回受控 + 确定性（重复调用一致、逆序输入同结果）+ 动态工具按实时描述召回 + **C1 回归（别名准入：`run the test suite` 不空、`stop/halt the assistant` 长句不空）** + CJK 与 0.2.1 旧算法逐条逐字等价 |
+| `tests/search-english-invariance.test.js` | 13 | **词表无关性（性质测试）**：词条必须含汉字；含 CJK 查询靠词表召回（探针有效性对照）；审查反例 + 批量英文/大小写/标点 + 400 条确定性伪随机 ASCII 在有/无中文词表下命中集逐字相同；名称精确查询不连坐；无命中串恒空；**`enKeywords` 只增不减且结果确定**；**中文路径绝不读取 `enKeywords`** |
+| `tests/search-holdout.test.js` | 52 | **独立 holdout 泛化**：47 条未参与词表设计的说法逐条断言命中 + 汇总下界 + holdout 不复用 40 条基准 + 词条 ≠ 任何 holdout 整句 |
+| `tests/static-lexicon.test.js` | 14 | 静态词表边界：每条词条必须含汉字、词条不等于任何完整查询、只覆盖内置名、**键集与真实工具面双向一致（缺键/多键都变红）**、**原型链安全**、运行时纯净（无 fs/LLM/缓存/计时器/import）、动态工具不被误召、不改 description |
 | `tests/executor.test.js` | 8 | executor 自动检测：不接管已有 executor（debug）、链上无 executor 补 delegate（warn）、精确卸载、resume 恢复（含降级警告自身抛错不 reject） |
-| `tests/gateway.test.js` | 20 | 门控、激活时序、executor 安装顺序（源码断言 + 注册失败重试）、旧 YAML 残留字段忽略、准入撤除、**提示词契约（0.2.3：最小必要集 / 不预激活 / 不叠加重叠 / Bash 足够时仅 Bash / 末页短提醒）** |
-| `tests/integration.test.js` | 27 | 分页（limit 1–50/offset/nextOffset）、无协调器直装网关的完全本地检索（llm 抛错桩零调用、无缓存落盘）、双字段/旧字段兼容、越界与无匹配提示区分、**中文 query → tool_search 命中 → tool_activate → mock 执行**（read/bash/grep/holdout 四条）、动态工具不被静态中文词表污染 |
-| `tests/scope-conflict.test.js` | 14 | Agent 层工具与网关的作用域冲突：双向安装顺序、同名覆盖、反复 sync 幂等、准入刷新失败不 fail-open、安装失败完整回退、`sync(ctx)` 仅一份的防复发断言、manifest 死代码断言 |
-| `tests/own-admission.test.js` | 11 | 统一准入：own Team/MCP 检索激活执行、reserved/run_code、动态增删、同名覆盖、resume、双向安装（2 项）、dispose/HMR、旧 allow 含 reserved、PTC/executor 不接管、运行时版本与 realpath |
-| `tests/core-guard.test.js` | 5 | **启动能力守卫（0.3.4 新增）**：官方 core（无 `catalog` / 不认 `includeOwn`）启用即抛错且信息指明 unified 定制 core ≥`0.2.2-rc.3.unified.1`、`catalog` 或 `restrict` 缺一都拒绝、`tools` 缺失时信息仍可读、停用时保持惰性不探测、定制 core 上放行 |
+| `tests/gateway.test.js` | 20 | 门控、激活时序、executor 安装顺序（源码断言 + 注册失败重试）、旧 YAML 残留字段忽略、准入撤除、**提示词契约（最小必要集 / 不预激活 / 不叠加重叠 / Bash 足够时仅 Bash / 末页短提醒）** |
+| `tests/integration.test.js` | 32 | 分页（limit 1–50/offset/nextOffset）、无协调器直装网关的完全本地检索（llm 抛错桩零调用、无缓存落盘）、**schema 独有能力（pdf/csv + 混合中文）走真实 `tool_search`**、**hits 形状/描述/激活执行不变**、泛词不刷目录、越界与无匹配提示区分、中文 query → tool_search → tool_activate → mock 执行、动态工具不被静态词表污染 |
+| `tests/scope-conflict.test.js` | 17 | Agent 层工具与网关的作用域冲突：双向安装顺序、同名覆盖、反复 sync 幂等、准入刷新失败不 fail-open、安装失败完整回退、`sync(ctx)` 仅一份的防复发断言、manifest 死代码断言 |
+| `tests/own-admission.test.js` | 11 | 统一准入：own Team/MCP 检索激活执行、reserved/run_code、动态增删、同名覆盖、resume、双向安装（2 项）、dispose/HMR、旧 allow 含 reserved、PTC/executor 不接管、定制 core 版本（rc.3/rc.5 unified）与 realpath |
+| `tests/core-guard.test.js` | 5 | **启动能力守卫（0.3.5 新增）**：官方 core（无 `catalog` / 不认 `includeOwn`）启用即抛错且信息指明 unified 定制 core ≥`0.2.2-rc.3.unified.1`、`catalog` 或 `restrict` 缺一都拒绝、`tools` 缺失时信息仍可读、停用时保持惰性不探测、定制 core 上放行 |
 
 集成测试直接加载真实的 `@deepseek-ai/dsh-tools` / `dsh-system-prompt` / `dsh-scope`，
 进程内运行。无协调器直装网关的集成测试保持完全本地：不联网、llm 抛错桩被调用
@@ -608,12 +669,12 @@ node --unhandled-rejections=strict --test tests/*.test.js   # 严格未处理拒
 | 空查询浏览 + 检索激活 | 隔离 profile / **装 tarball** | `tool_search` 返回分页字段；`tool_activate` 回报「next step」 |
 | 激活后下一步可调用 | 隔离 profile / **装 tarball** | 同一会话后续 `reason=change` 的 `request/header` 多出该工具，随后真实调用成功 |
 | 搜索热路径零等待 | 隔离 profile / **装 tarball** | 首次中文搜索同步返回（实测耗时），后台元数据生成请求独立于搜索完成 |
-| 自动中文元数据 | 隔离 profile / **临时 `DSH_HOME` + mock 微博工具** | 真实模型生成合法词表并落临时缓存；后续「发微博」命中、激活与 mock 执行成功；`autoMetadata=false` 完全本地由回归测试覆盖 |
+| 自动双语元数据 | 隔离 profile / **临时 `DSH_HOME` + mock 微博工具** | 真实模型生成合法中文词表与英文同义词并落临时缓存；后续「发微博」与英文同义说法命中、激活与 mock 执行成功；`autoMetadata=false` 完全本地、schema 检索照常由回归测试覆盖 |
 | PTC 不被接管 | 隔离 profile / **装 tarball** | root 挂 PTC executor 时 `run_code` 仍在、目录工具执行走 PTC |
 | resume 激活恢复 | 隔离 profile / **装 tarball** | 重载会话后历史用过的工具自动回到激活集 |
 | HMR 重载老会话仍生效 | 隔离 profile / **`link:`** | 改写插件源码触发 HMR 重载后，同一会话的后续轮次目录工具仍在、可重新激活并调用 |
 
-前三条在**装 tarball** 的隔离 profile 里验证，即验证的是发布产物本身。自动中文
+前三条在**装 tarball** 的隔离 profile 里验证，即验证的是发布产物本身。自动双语
 元数据链路按 Task 5 约束在临时 `DSH_HOME`、隔离副本与 mock 工具上验收：不调用
 真实微博 MCP、不创建生产测试会话。HMR 重载必须在 `link:` 的隔离 profile 上验证，
 因为 HMR 要监听源码目录才能触发重载——验证时的源码与最终 tarball 内的代码逐字节

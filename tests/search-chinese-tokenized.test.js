@@ -28,6 +28,7 @@ import assert from "node:assert/strict";
 
 import { matchEntries, matchEntriesWithoutChineseLexicon } from "../lib/tool-catalog.js";
 import { mixedTokenSequence } from "../lib/chinese-lexicon.js";
+import { extractSchemaSearch } from "../lib/schema-search.js";
 
 const names = (hits) => hits.map((entry) => entry.name);
 
@@ -372,4 +373,75 @@ test("分词层契约：mixedTokenSequence 对本任务固定查询产出预期 
   assert.deepEqual(mixedTokenSequence("weibo 微博"), ["weibo", "微博"]);
   assert.deepEqual(mixedTokenSequence("微博 发"), ["微博", "发"]);
   assert.deepEqual(mixedTokenSequence("获取微博热搜"), ["获取", "微博", "热", "搜"]);
+});
+
+// ============================================================
+// schema 字段与 token 路径的边界（Task 2）
+// ============================================================
+
+/** 真实工具的通用参数：anchor 是 `path`/`format`，说明是中文。 */
+const GENERIC_PARAMETERS = {
+  type: "object",
+  properties: {
+    path: { type: "string", description: "文件路径。" },
+    format: { type: "string", description: "输出格式。" },
+    offset: { type: "integer" },
+  },
+};
+
+test("挂上通用 schema 后既有 token 判定逐条不变", () => {
+  const { text, anchors, valueAnchors } = extractSchemaSearch(GENERIC_PARAMETERS);
+  const entries = [{
+    ...WEIBO,
+    cnKeywords: ["发布微博"],
+    schemaText: text,
+    schemaAnchors: anchors,
+    schemaValueAnchors: valueAnchors,
+  }];
+  const cases = [
+    ["发布微博", [WEIBO.name]],
+    // 「发」不在关键词 token 集 → 覆盖 1/2，短查询缺 token 仍不得命中；
+    // schemaText 的「文件/路径/输出/格式」既不放宽覆盖，也不构成强命中。
+    ["发微博", []],
+    ["发布", [WEIBO.name]],
+  ];
+  for (const [query, expected] of cases) {
+    assert.deepEqual(
+      names(matchEntries(entries, query)),
+      expected,
+      `挂 schema 后「${query}」的判定不得改变`,
+    );
+  }
+});
+
+test("schemaText 只在强命中已成立时补覆盖，不能替代强命中", () => {
+  const extracted = extractSchemaSearch({
+    type: "object",
+    properties: { mode: { type: "string", description: "正文输出" } },
+  });
+  const schema = {
+    schemaText: extracted.text,
+    schemaAnchors: extracted.anchors,
+    schemaValueAnchors: extracted.valueAnchors,
+  };
+  // 7 个 token：关键词「获取微博热搜」强命中 4 个 → 4/7 ≈ 0.57 < 0.6；
+  // schemaText 的「正文」补一个覆盖 token → 5/7 ≈ 0.71 >= 0.6，且强命中已成立。
+  const strong = {
+    name: "mcp__weibo__hot_search",
+    cnKeywords: ["获取微博热搜"],
+    cnSummary: "定时提醒任务。",
+    ...schema,
+  };
+  assert.deepEqual(
+    names(matchEntries([strong], "微博热搜获取评论列表正文")),
+    [strong.name],
+    "强命中成立时 schemaText 可补足长查询覆盖率",
+  );
+  // 同一个 schemaText 单独命中（无名称/别名/关键词、无稀有 anchor）不得准入。
+  const weak = { name: "mcp__other__tool", ...schema };
+  assert.deepEqual(
+    names(matchEntries([weak], "正文输出")),
+    [],
+    "schemaText-only 不得单独召回",
+  );
 });

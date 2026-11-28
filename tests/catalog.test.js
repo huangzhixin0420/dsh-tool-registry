@@ -19,7 +19,7 @@ import {
 // 配置解包
 // ============================================================
 
-test("readConfig 解包字段级 volatile 引用（缺省开启自动中文元数据）", () => {
+test("readConfig 解包字段级 volatile 引用（缺省开启自动双语元数据）", () => {
   const config = { enabled: { get: () => true } };
   assert.deepEqual(readConfig(config), { enabled: true, autoMetadata: true });
 });

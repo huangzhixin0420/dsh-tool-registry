@@ -16,12 +16,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Context } from "@deepseek-ai/cordis";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { createScope } from "@deepseek-ai/dsh-scope";
 
 import { installOnAgent } from "../index.js";
+import { MetadataCoordinator } from "../lib/metadata-coordinator.js";
+import { MetadataStore, metadataSignature } from "../lib/search-metadata.js";
 import { matchEntries, matchEntriesWithoutChineseLexicon } from "../lib/tool-catalog.js";
 import { lexiconTerms, STATIC_LEXICON } from "../lib/static-lexicon.js";
 
@@ -69,11 +73,11 @@ function trapMetadata(entry, onRead = () => {}) {
 }
 
 /** 与 integration.test.js 同型的真实 DSH 工具定义。 */
-function makeTool(name, description = `tool ${name}`) {
+function makeTool(name, description = `tool ${name}`, parameters = { type: "object", properties: {} }) {
   return {
     name,
     description,
-    parameters: { type: "object", properties: {} },
+    parameters,
     output: { schema: { type: "object" }, render: () => [{ type: "text", text: "ok" }] },
     execute: async () => ({ ok: name }),
   };
@@ -102,7 +106,7 @@ function makeCoordinator({ decorate = () => undefined, injectGhost = false, tran
 }
 
 /** 造一个带 agent scope 网关与可选协调器的运行时。 */
-async function harness({ rootTools = [], metadataCoordinator } = {}) {
+async function harness({ rootTools = [], metadataCoordinator, agent: agentOption } = {}) {
   const ctx = new Context();
   await ctx.plugin(SystemPrompt);
   await ctx.plugin(ToolsService);
@@ -113,11 +117,11 @@ async function harness({ rootTools = [], metadataCoordinator } = {}) {
       throw new Error("tool_search 不得调用 llm.stream");
     },
   });
-  for (const [name, description] of rootTools) {
-    ctx.tools.register(makeTool(name, description));
+  for (const [name, description, parameters] of rootTools) {
+    ctx.tools.register(makeTool(name, description, parameters));
   }
 
-  const agent = { id: "task3-agent" };
+  const agent = agentOption ?? { id: "task3-agent" };
   const scope = createScope(ctx, agent);
   let gatewayCtx;
   const fiber = scope.ctx.plugin({
@@ -276,6 +280,91 @@ test("非 CJK 查询不读取 cnSummary / cnKeywords（getter 读取即抛错）
 });
 
 // ============================================================
+// Task 3：生成英文同义词（enKeywords）只进非 CJK 匹配
+// ============================================================
+
+const QUBIT_EN = Object.freeze({
+  name: "mcp__vendor__qubit_calibrator",
+  description: "Calibrate a qubit register.",
+  enKeywords: ["quantum entanglement tuning", "qubit coherence alignment"],
+});
+
+test("enKeywords 让纯英文查询召回描述里没有该说法的工具（Task 3 的核心收益）", () => {
+  assert.deepEqual(
+    names(matchEntries([VENDOR], "quantum entanglement")),
+    [],
+    "无英文同义词时该说法必须空命中",
+  );
+  assert.deepEqual(
+    names(matchEntries([QUBIT_EN], "quantum entanglement")),
+    [VENDOR.name],
+    "有当前签名生成的英文同义词即可召回",
+  );
+  assert.deepEqual(
+    names(matchEntries([QUBIT_EN], "QUANTUM ENTANGLEMENT")),
+    [VENDOR.name],
+    "英文同义词与大小写无关",
+  );
+  assert.deepEqual(
+    names(matchEntries([QUBIT_EN], "qubit coherence alignments")),
+    [VENDOR.name],
+    "同义词同样走既有词形归一口径（复数 ≡ 词根）",
+  );
+});
+
+test("enKeywords 命中排在名称命中之后（合成同义词不得盖过实时本地信号）", () => {
+  const entries = [
+    { name: "zz_keyword_only", description: "Unrelated description.", enKeywords: ["quantum entanglement"] },
+    { name: "aa_quantum_tool", description: "Unrelated description." },
+  ];
+  assert.deepEqual(names(matchEntries(entries, "quantum")), ["aa_quantum_tool", "zz_keyword_only"]);
+});
+
+test("CJK 查询绝不读取 enKeywords（getter 抛错也不影响中文召回）", () => {
+  const trapped = { ...DECORATED_WEIBO };
+  Object.defineProperty(trapped, "enKeywords", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw new Error("CJK 路径读取了 enKeywords");
+    },
+  });
+  for (const query of ["发微博", "发布微博", "发布一条微博动态"]) {
+    assert.doesNotThrow(() => matchEntries([trapped], query), "中文路径不得读取 enKeywords");
+    assert.deepEqual(names(matchEntries([trapped], query)), [WEIBO.name], `中文召回不受影响：「${query}」`);
+  }
+});
+
+test("enKeywords 内容不得让中文查询命中（只进非 CJK 匹配）", () => {
+  const entry = {
+    name: "mcp__vendor__qubit_calibrator",
+    description: "Calibrate a qubit register.",
+    enKeywords: ["量子纠缠校准", "量子比特校准"],
+  };
+  for (const query of ["量子纠缠校准", "量子比特校准"]) {
+    assert.deepEqual(names(matchEntries([entry], query)), [], `中文查询「${query}」不得消费 enKeywords`);
+  }
+});
+
+test("非法 enKeywords 安全降级：非数组/全非法项不制造命中，混入非法项只用合法项", () => {
+  const notArray = { name: "t_not_array", description: "Unrelated.", enKeywords: "quantum entanglement" };
+  const allBad = { name: "t_all_bad", description: "Unrelated.", enKeywords: [null, 42, "", "  "] };
+  const mixed = { name: "t_mixed", description: "Unrelated.", enKeywords: ["quantum entanglement", 7] };
+  const thrower = { name: "t_thrower", description: "Unrelated." };
+  Object.defineProperty(thrower, "enKeywords", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw new Error("坏 enKeywords");
+    },
+  });
+
+  assert.deepEqual(names(matchEntries([notArray, allBad, thrower], "quantum entanglement")), []);
+  assert.deepEqual(names(matchEntries([mixed], "quantum entanglement")), ["t_mixed"]);
+  assert.deepEqual(names(matchEntries([thrower], "quantum entanglement")), [], "抛错字段降级为空，不得让搜索失败");
+});
+
+// ============================================================
 // Step 5：真实 tool_search 接入可选协调器
 // ============================================================
 
@@ -308,7 +397,16 @@ test("tool_search 将实时排序条目与 {ctx,agent} 传给协调器，且同�
     "传给协调器的必须是实时 tools.catalog(scope) 的名称排序快照",
   );
   for (const entry of entries) {
-    assert.deepEqual(Object.keys(entry).sort(), ["description", "name"], "实时条目不得预先携带缓存字段");
+    // Task 4 起实时条目还携带 schema 检索字段（能力词只写在参数 schema 里），
+    // 但仍不得预先携带任何缓存元数据字段。
+    assert.deepEqual(
+      Object.keys(entry).sort(),
+      ["description", "name", "schemaAnchors", "schemaText", "schemaValueAnchors"],
+      "实时条目只带实时目录字段（含 schema 检索字段），不得携带缓存字段",
+    );
+    assert.equal(typeof entry.schemaText, "string");
+    assert.ok(Array.isArray(entry.schemaAnchors));
+    assert.ok(Array.isArray(entry.schemaValueAnchors));
   }
 
   assert.deepEqual(result.hits.map((hit) => hit.name), [WEIBO.name], "返回值直接用于中文匹配");
@@ -562,4 +660,133 @@ test("旧词表兜底只影响召回：不改实时 description、工具存在�
   assert.equal(runtime.ctx.tools.view(runtime.agent).visible.has(WEIBO.name), false, "旧词表不得授予可见性");
   assert.equal(runtime.ctx.tools.executable(WEIBO.name, runtime.agent, runtime.toolSet), undefined, "旧词表不得授予执行权");
   assert.equal(runtime.llmCalls(), 0);
+});
+
+// ============================================================
+// Task 4：真实协调器 + 真实 tool_search 的双语 schema 检索接入
+// ============================================================
+
+/** 临时目录里的真实 store：不读也不写用户真实 `~/.dsh`。 */
+function tempStore() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tr-task4-"));
+  return new MetadataStore({ file: path.join(dir, "search-metadata.json") });
+}
+
+/** 能力只写在参数 schema 里：描述刻意不含格式词。 */
+const OFFICE_CONVERT_PARAMETERS = {
+  type: "object",
+  properties: {
+    path: { type: "string", description: "Source document path." },
+    format: { type: "string", enum: ["pdf", "csv", "docx"] },
+  },
+};
+
+const PHASE_DIAL = Object.freeze({
+  name: "mcp__vendor__phase_dial",
+  description: "Adjust the phase dial of the rack.",
+});
+const PHASE_DIAL_METADATA = Object.freeze({
+  cnSummary: "调整机架上的相位旋钮。",
+  cnKeywords: ["相位旋钮"],
+  enKeywords: ["qubit coherence tuning", "quantum entanglement"],
+});
+
+test("真实协调器：英文生成同义词可让纯英文查询命中，中文路径不消费它", async () => {
+  const store = tempStore();
+  store.put({
+    name: PHASE_DIAL.name,
+    signature: metadataSignature(PHASE_DIAL.name, PHASE_DIAL.description, ""),
+    ...PHASE_DIAL_METADATA,
+  });
+  const coordinator = new MetadataCoordinator({ store });
+  try {
+    const runtime = await harness({
+      rootTools: [[PHASE_DIAL.name, PHASE_DIAL.description]],
+      metadataCoordinator: coordinator,
+    });
+    // 前置：本地名称/描述里没有任何 qubit/coherence 词，只能靠 enKeywords 命中。
+    assert.deepEqual(names(matchEntries([PHASE_DIAL], "qubit coherence")), []);
+    const en = await runtime.callTool("tool_search", { query: "qubit coherence" });
+    assert.deepEqual(names(en.hits), [PHASE_DIAL.name], "英语生成同义词必须能独立召回");
+    assert.deepEqual(Object.keys(en.hits[0]).sort(), ["activated", "description", "name"]);
+    assert.equal(en.hits[0].description, PHASE_DIAL.description, "生成同义词不得改写描述");
+
+    // enKeywords 只属英文路径：只给英文同义词时，中文查询必须空命中。
+    const cn = await runtime.callTool("tool_search", { query: "量子纠缠" });
+    assert.deepEqual(cn.hits, [], "中文路径绝不能用 enKeywords 召回");
+  } finally {
+    coordinator.dispose();
+  }
+});
+
+test("模型失败：schema 本地检索照常、不写成功缓存、不阻断后续搜索", async () => {
+  const store = tempStore();
+  const coordinator = new MetadataCoordinator({ store });
+  try {
+    const runtime = await harness({
+      rootTools: [["office_convert", "Convert office documents between types.", OFFICE_CONVERT_PARAMETERS]],
+      metadataCoordinator: coordinator,
+      // 给出真实的会话路由，让后台确实走到 llm.stream（由 harness 的抛错桩模拟模型失败），
+      // 而不是在「取不到路由」阶段就提前退出。
+      agent: {
+        id: "task4-route-agent",
+        session: { requestHeader: () => ({ config: { provider: "mock", model: "mock-model" } }) },
+      },
+    });
+    const first = await resolveBefore(
+      runtime.callTool("tool_search", { query: "pdf" }),
+      1000,
+      "搜索不得等待模型",
+    );
+    assert.deepEqual(names(first.hits), ["office_convert"], "schema 本地检索不依赖模型");
+    const mixed = await resolveBefore(
+      runtime.callTool("tool_search", { query: "把报告转成pdf" }),
+      1000,
+      "混合中文查询不得等待模型",
+    );
+    assert.deepEqual(names(mixed.hits), ["office_convert"], "稀有 schema 值锚点在真实搜索里可准入");
+
+    await coordinator.idle();
+    assert.ok(runtime.llmCalls() > 0, "后台确实尝试过模型");
+    assert.equal(store.getLatest("office_convert"), undefined, "模型失败不得写入成功缓存");
+
+    // 失败之后搜索仍然可用，仍不等待任何东西。
+    const again = await resolveBefore(
+      runtime.callTool("tool_search", { query: "pdf" }),
+      1000,
+      "模型失败后搜索不得被阻断",
+    );
+    assert.deepEqual(names(again.hits), ["office_convert"]);
+  } finally {
+    coordinator.dispose();
+  }
+});
+
+test("CJK 与空查询绝不读取 enKeywords（getter 读取即抛错）", async () => {
+  let reads = 0;
+  const { coordinator } = makeCoordinator({
+    decorate: (entry) => {
+      const clone = { ...entry };
+      Object.defineProperty(clone, "enKeywords", {
+        enumerable: true,
+        configurable: true,
+        get() {
+          reads += 1;
+          throw new Error("CJK 或空查询读取了 enKeywords");
+        },
+      });
+      return clone;
+    },
+  });
+  const runtime = await harness({
+    rootTools: [["read", "Read a UTF-8 text file and return its contents."]],
+    metadataCoordinator: coordinator,
+  });
+  for (const query of ["", "   ", "读文件", "读取文本文件"]) {
+    await assert.doesNotReject(
+      runtime.callTool("tool_search", { query }),
+      `「${query}」不得读取 enKeywords`,
+    );
+  }
+  assert.equal(reads, 0, "enKeywords 只属于非 CJK 非空查询路径");
 });

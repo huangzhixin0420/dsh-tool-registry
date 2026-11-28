@@ -277,9 +277,9 @@ test("buildSummary 停用时只说保留配置", () => {
   assert.equal(buildSummary({ enabled: false, autoMetadata: false }), "已停用，配置保留");
 });
 
-test("buildSummary 区分自动中文词表与仅本地检索", () => {
+test("buildSummary 区分自动双语词表与仅本地检索", () => {
   const { buildSummary } = loadTestExports();
-  assert.equal(buildSummary({ enabled: true, autoMetadata: true }), "已启用，自动中文词表");
+  assert.equal(buildSummary({ enabled: true, autoMetadata: true }), "已启用，自动双语词表");
   assert.equal(buildSummary({ enabled: true, autoMetadata: false }), "已启用，仅本地检索");
   assert.ok(!buildSummary({ enabled: true, autoMetadata: true }).includes("自动翻译"));
   assert.ok(!buildSummary({ enabled: true, autoMetadata: false }).includes("条"));

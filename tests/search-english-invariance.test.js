@@ -14,14 +14,19 @@
  * 召回（按词匹配 + 词形归一 + 相关性排序），英文结果**必然**与旧算法不同——
  * 那条断言已与新设计冲突，**不能**再要求「与旧缺陷一致」。
  *
- * 现在断言的是**词表无关性 + 动态元数据无关性**（更强、真正想要的性质）：
+ * 现在断言的是**词表无关性 + 动态元数据契约**（更强、真正想要的性质）：
  *
  * 1. **词表不增项**：对任意不含 CJK 的查询，命中集必须等于「同一个匹配器、但把
  *    词表当作空表」的命中集。即词表对英文查询的贡献恒为 0。
- * 2. **动态中文元数据不改变英文命中集与顺序**：条目带任意 `cnSummary` /
+ * 2. **中文动态元数据不改变英文命中集与顺序**：条目带任意 `cnSummary` /
  *    `cnKeywords` 时，英文路径必须逐字相同，甚至不得读取这些字段。
  * 3. **词条必须含 CJK**：结构上禁掉 ASCII 词条这类漂移源。
  * 4. **名称精确查询、无命中串、伪随机垃圾串**不得被污染。
+ * 5. **Task 4：`enKeywords` 只属英文路径**——含汉字与空查询绝不读取该字段。
+ * 6. **Task 3 起英文动态元数据（`enKeywords`）只做召回增强**：当前签名的生成
+ *    同义词可以新增或重排英文命中，但绝不删除既有本地命中、不改变命中顺序的
+ *    相对关系；字段缺失/非法/抛错时结果与没有该字段逐字相同（陈旧的或坏掉的
+ *    元数据永远不是权威），并且同一输入的输出恒等、与输入顺序无关。
  *
  * 第 1 条用「词表注入探针」实现，而不是复制一份匹配器：在同一个 `matchEntries`
  * 上跑两次，一次让 `lexiconMatches` 恒 false（通过导出参数/桩），因此不依赖
@@ -237,6 +242,120 @@ test("无命中保障：不存在串、纯符号、纯空白查询恒空", () =>
       namesOf(matchEntries(ENTRIES, query)),
       [],
       `「${query}」必须空命中`,
+    );
+  }
+});
+
+// ============================================================
+// Task 3 契约：enKeywords 只增不减、本地行为确定、坏元数据不是权威
+// ============================================================
+
+/** Task 3：带英文同义词的合成工具（描述里没有这些说法，只能靠生成词命中）。 */
+const QUBIT = Object.freeze({
+  name: "mcp__vendor__qubit_calibrator",
+  description: "Calibrate a qubit register.",
+});
+const QUBIT_WITH_ENGLISH = Object.freeze({
+  ...QUBIT,
+  enKeywords: ["quantum entanglement tuning", "qubit coherence alignment"],
+});
+
+test("enKeywords 只做召回增强：可新增命中，但既有本地命中一条不丢且相对顺序不变", () => {
+  const base = [...ENTRIES, QUBIT];
+  const decorated = [...ENTRIES, QUBIT_WITH_ENGLISH];
+  const queries = [
+    "quantum entanglement",
+    "qubit coherence",
+    "read file",
+    "regular expression",
+    "scheduled task",
+    "post status",
+  ];
+  for (const query of queries) {
+    const before = namesOf(matchEntries(base, query));
+    const after = namesOf(matchEntries(decorated, query));
+    assert.ok(after.length >= before.length, `「${query}」enKeywords 不得减少命中`);
+    assert.deepEqual(
+      after.filter((name) => before.includes(name)),
+      before,
+      `「${query}」既有命中的相对顺序必须保持`,
+    );
+  }
+  assert.ok(
+    !namesOf(matchEntries(base, "quantum entanglement")).includes(QUBIT.name),
+    "fixture 前置：无英文同义词时合成工具不得被该说法召回",
+  );
+  assert.ok(
+    namesOf(matchEntries(decorated, "quantum entanglement")).includes(QUBIT.name),
+    "当前签名的 enKeywords 必须可以新增命中",
+  );
+});
+
+test("坏/缺失 enKeywords 不是权威：结果与没有该字段逐字相同，且绝不抛错", () => {
+  const throwing = ENTRIES.map((entry) => {
+    const clone = { ...entry };
+    Object.defineProperty(clone, "enKeywords", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        throw new Error("坏掉的英文同义词元数据");
+      },
+    });
+    return clone;
+  });
+  const malformed = ENTRIES.map((entry, index) => ({
+    ...entry,
+    enKeywords: index % 3 === 0 ? "not an array" : index % 3 === 1 ? [null, 42, ""] : [],
+  }));
+  for (const query of ["read file", "grep", "", "zzz_no_such_tool", "pdf document"]) {
+    const baseline = namesOf(matchEntries(ENTRIES, query));
+    for (const [label, entries] of [["抛错", throwing], ["非法", malformed]]) {
+      assert.doesNotThrow(() => matchEntries(entries, query), `${label} enKeywords 不得让搜索失败：「${query}」`);
+      assert.deepEqual(
+        namesOf(matchEntries(entries, query)),
+        baseline,
+        `${label} enKeywords 不得改变「${query}」的英文命中`,
+      );
+    }
+  }
+});
+
+test("带 enKeywords 的目录仍确定：重复调用、输入顺序打乱都得到同一结果", () => {
+  const entries = ENTRIES.map((entry, index) => ({
+    ...entry,
+    enKeywords: index % 4 === 0 ? ["quantum entanglement tuning"] : [],
+  }));
+  for (const item of FIXTURE_QUERIES) {
+    const first = namesOf(matchEntries(entries, item.query));
+    assert.deepEqual(namesOf(matchEntries(entries, item.query)), first, `「${item.query}」必须可复现`);
+    assert.deepEqual(
+      namesOf(matchEntries([...entries].reverse(), item.query)),
+      first,
+      `「${item.query}」不得依赖输入顺序`,
+    );
+  }
+});
+
+test("中文路径绝不读取 enKeywords（getter 读取即抛错）", () => {
+  // 真实 tool_search 对 CJK 查询只装饰 cn*，本条守住匹配器层面同一条边界：
+  // 英文生成同义词不得参与任何中文命中或排序。
+  const entries = ENTRIES.map((entry) => {
+    const clone = { ...entry };
+    Object.defineProperty(clone, "enKeywords", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        throw new Error("中文路径读取了 enKeywords");
+      },
+    });
+    return clone;
+  });
+  for (const query of ["读取文本文件", "搜索文件内容", "发微博", "运行终端命令", "量子纠缠"]) {
+    assert.doesNotThrow(() => matchEntries(entries, query), `「${query}」不得读取 enKeywords`);
+    assert.deepEqual(
+      namesOf(matchEntries(entries, query)),
+      namesOf(matchEntries(ENTRIES, query)),
+      `「${query}」中文命中集与顺序必须与没有 enKeywords 时逐字相同`,
     );
   }
 });

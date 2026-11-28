@@ -1,7 +1,7 @@
 {
   "name": "dsh-tool-registry",
-  "version": "0.3.4",
-  "description": "DSH 工具按需加载：工具默认不进入模型上下文，模型通过 tool_search 检索、tool_activate 激活后才可调用。",
+  "version": "0.3.5",
+  "description": "DSH 工具按需加载：工具默认不进入模型上下文，模型通过 tool_search 检索、tool_activate 激活后才可调用；检索覆盖名称、描述与参数 schema 的中英双语说法。",
   "keywords": [
     "deepseek-harness",
     "dsh",

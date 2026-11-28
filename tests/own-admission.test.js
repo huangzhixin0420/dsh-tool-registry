@@ -2,8 +2,8 @@
  * 统一工具准入回归测试：普通内置、MCP、Team 及其他 Agent own 层工具全部经
  * `tool_search` 检索、`tool_activate` 激活后才进入模型 schema 与执行准入。
  *
- * 运行时使用定制 `@deepseek-ai/dsh-tools`：`0.2.2-rc.3.unified.1` 或
- * `0.2.2-rc.5.unified.1`（两版接口一致）。
+ * 运行时使用定制 `@deepseek-ai/dsh-tools`：`0.2.2-rc.3.unified.1`、
+ * `0.2.2-rc.3.unified.2` 或 `0.2.2-rc.5.unified.1`（三者接口一致）。
  * `catalog()` 是近者覆盖后的注册全集，`restrict({ allow, includeOwn: true })`
  * 同时管理 own 与继承层；可见性、执行仍由核心 `view()` 决定。
  */

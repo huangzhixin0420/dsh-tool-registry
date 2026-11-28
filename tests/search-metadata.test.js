@@ -1,11 +1,13 @@
 /**
- * Task 1：内容签名与多版本元数据缓存。
+ * 内容签名与多版本双语检索元数据缓存。
  *
  * 约定：本文件所有磁盘状态一律落在 `os.tmpdir()` 的独立临时目录，
  * 绝不读写真实 `~/.dsh` 或仓库内路径。
  *
- * Step 1：签名稳定性、名称/描述/提示版本区分、多版本共存、非法数据安全丢弃，
- *         以及 `get` 不返回非当前签名的数据。
+ * Step 1：签名稳定性、名称/描述/提示版本/参数 schema 区分、多版本共存、
+ *         非法数据安全丢弃，以及 `get` 不返回非当前签名的数据。
+ * Task 3：签名加入 canonical `schemaText`（键重排不变、语义变化改变），
+ *         变体新增 `enKeywords`，旧缓存（无该字段）仍可读。
  * Step 4：并发保存/磁盘预存变体不丢条目、注入 now 的 30 天回收，
  *         以及工程裁决——`prune()` 掉的条目不得在后续 `save()` 合并时复活。
  *
@@ -19,6 +21,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
+import { extractSchemaSearch } from "../lib/schema-search.js";
 import {
   METADATA_PROMPT_VERSION,
   MetadataStore,
@@ -40,9 +43,9 @@ function tempFile(label = "tr-search-metadata-") {
   };
 }
 
-/** 标准合法变体数据（不含 lastSeen，由实现补齐）。 */
-function variant(name, signature, summary = "发布一条微博。", keywords = ["发微博", "发布微博"]) {
-  return { name, signature, cnSummary: summary, cnKeywords: [...keywords] };
+/** 标准合法变体数据（不含 lastSeen，由实现补齐）；`extra` 可覆盖英文同义词等字段。 */
+function variant(name, signature, summary = "发布一条微博。", keywords = ["发微博", "发布微博"], extra = {}) {
+  return { name, signature, cnSummary: summary, cnKeywords: [...keywords], ...extra };
 }
 
 /** 直接读盘，验证真实持久化形状。 */
@@ -65,7 +68,6 @@ function diskVariant(overrides = {}) {
     ...overrides,
   };
 }
-
 /** 构造完整的缓存文件对象。 */
 function diskPayload(tools) {
   return { version: 1, tools };
@@ -93,20 +95,31 @@ test("metadataSignature 对相同输入稳定，并输出 SHA-256 十六进制",
   assertSha256(a);
 });
 
-test("metadataSignature 输入为 版本 + \\0 + name + \\0 + normalizedDescription", () => {
+test("metadataSignature 输入为 版本 + \\0 + name + \\0 + 描述 + \\0 + schemaText", () => {
   const original = metadataSignature(NAME, DESC);
-  const preimage = (version) => `${version}\0${NAME}\0${DESC}`;
+  const preimage = (version, schemaText = "") => `${version}\0${NAME}\0${DESC}\0${schemaText}`;
   assert.equal(original, sha256(preimage(METADATA_PROMPT_VERSION)));
+  assert.equal(original, metadataSignature(NAME, DESC, ""), "省略 schemaText 必须等价于空串");
+  assert.notEqual(
+    original,
+    sha256(`${METADATA_PROMPT_VERSION}\0${NAME}\0${DESC}`),
+    "Task 3 前的旧 preimage（无 schema 段）不得再成立",
+  );
   assert.notEqual(original, sha256(preimage(`${METADATA_PROMPT_VERSION}-next`)), "提示版本变化必须改变签名");
   assert.equal(typeof METADATA_PROMPT_VERSION, "string");
   assert.ok(METADATA_PROMPT_VERSION.length > 0);
 });
 
-test("metadataSignature 对名称、描述任一变化都不同", () => {
-  const original = metadataSignature(NAME, DESC);
-  assert.notEqual(metadataSignature("mcp__weibo__weibo_send_dm", DESC), original, "名称变化");
-  assert.notEqual(metadataSignature(NAME, "Send a direct message."), original, "描述变化");
-  assert.equal(metadataSignature(NAME, DESC, "ignored"), original, "多余参数不得影响签名");
+test("metadataSignature 对名称、描述、schema 任一变化都不同", () => {
+  const schemaText = extractSchemaSearch({
+    type: "object",
+    properties: { format: { type: "string", enum: ["pdf", "csv"] } },
+  }).text;
+  const original = metadataSignature(NAME, DESC, schemaText);
+  assert.notEqual(metadataSignature("mcp__weibo__weibo_send_dm", DESC, schemaText), original, "名称变化");
+  assert.notEqual(metadataSignature(NAME, "Send a direct message.", schemaText), original, "描述变化");
+  assert.notEqual(metadataSignature(NAME, DESC), original, "schemaText 出现/消失必须改变签名");
+  assert.notEqual(metadataSignature(NAME, DESC, "ignored"), original, "第三个参数是 schemaText，必须参与签名");
 });
 
 test("metadataSignature 规范化描述空白并容忍非字符串描述", () => {
@@ -122,6 +135,86 @@ test("metadataSignature 对名字/描述里嵌入 NUL 不会与另一对输入�
     metadataSignature("a", "b\0c"),
     "分隔符必须保持输入域单射",
   );
+  assert.notEqual(
+    metadataSignature("a", "b", "c\0d"),
+    metadataSignature("a", "b\0c", "d"),
+    "schema 段在 NUL 处不得与描述段混淆",
+  );
+});
+
+test("metadataSignature 对 canonical schema 键重排与多余空白不敏感", () => {
+  const parameters = {
+    type: "object",
+    properties: {
+      format: { type: "string", title: "Output format", enum: ["pdf", "csv"] },
+      path: { type: "string" },
+    },
+  };
+  const reordered = {
+    properties: {
+      path: { type: "string" },
+      format: { enum: ["pdf", "csv"], title: "Output format", type: "string" },
+    },
+    type: "object",
+  };
+  const canonical = extractSchemaSearch(parameters).text;
+  assert.equal(
+    extractSchemaSearch(reordered).text,
+    canonical,
+    "fixture 前置：仅键顺序不同的 schema 必须得到同一 canonical 文本",
+  );
+  assert.equal(
+    metadataSignature(NAME, DESC, extractSchemaSearch(reordered).text),
+    metadataSignature(NAME, DESC, canonical),
+    "键重排不得触发生成",
+  );
+  // schemaText 已由提取器规范化；调用方多写的空白同样不得改变签名。
+  assert.equal(
+    metadataSignature(NAME, DESC, `  ${canonical}\n`),
+    metadataSignature(NAME, DESC, canonical),
+    "schema 段的多余空白不影响签名",
+  );
+});
+
+test("metadataSignature 对 schema 语义变化敏感（枚举值、类型、结构）", () => {
+  const base = {
+    type: "object",
+    properties: {
+      format: { type: "string", enum: ["pdf", "csv"] },
+      path: { type: "string" },
+    },
+  };
+  const signatureOf = (parameters) => metadataSignature(NAME, DESC, extractSchemaSearch(parameters).text);
+  const original = signatureOf(base);
+  const changedEnum = signatureOf({
+    ...base,
+    properties: {
+      ...base.properties,
+      format: { ...base.properties.format, enum: ["pdf", "csv", "xlsx"] },
+    },
+  });
+  assert.notEqual(changedEnum, original, "枚举值变化必须改变签名");
+
+  const changedType = signatureOf({
+    ...base,
+    properties: { ...base.properties, path: { type: "number" } },
+  });
+  assert.notEqual(changedType, original, "参数类型变化必须改变签名");
+
+  const changedKey = signatureOf({
+    ...base,
+    properties: { ...base.properties, target: { type: "string" } },
+  });
+  assert.notEqual(changedKey, original, "参数名变化必须改变签名");
+
+  const withDescription = signatureOf({
+    ...base,
+    properties: {
+      ...base.properties,
+      format: { ...base.properties.format, description: "Target document format." },
+    },
+  });
+  assert.notEqual(withDescription, original, "参数描述变化必须改变签名（语义变化）");
 });
 
 // ============================================================
@@ -185,8 +278,8 @@ test("同名两个签名可同时 get；get 不返回其他签名或过期签名
     const store = new MetadataStore({ file: t.file });
     store.load();
 
-    assert.deepEqual(store.get(NAME, sigA), { cnSummary: "版本 A", cnKeywords: ["发微博"] });
-    assert.deepEqual(store.get(NAME, sigB), { cnSummary: "版本 B", cnKeywords: ["发私信"] });
+    assert.deepEqual(store.get(NAME, sigA), { cnSummary: "版本 A", cnKeywords: ["发微博"], enKeywords: [] });
+    assert.deepEqual(store.get(NAME, sigB), { cnSummary: "版本 B", cnKeywords: ["发私信"], enKeywords: [] });
     assert.equal(store.get(NAME, sigC), undefined, "过期签名之外的数据不得返回");
     assert.equal(store.get("other_tool", sigA), undefined);
     assert.equal(store.get(NAME, "not-a-signature"), undefined);
@@ -206,7 +299,7 @@ test("put 只更新内存；save 落盘为 version=1 且 variants[signature] 形
     store.put(variant(NAME, sig, "发布微博", ["发微博", "发博文"]));
     assert.equal(fs.existsSync(t.file), false, "put 不得写盘");
 
-    assert.deepEqual(store.get(NAME, sig), { cnSummary: "发布微博", cnKeywords: ["发微博", "发博文"] });
+    assert.deepEqual(store.get(NAME, sig), { cnSummary: "发布微博", cnKeywords: ["发微博", "发博文"], enKeywords: [] });
     await store.save();
 
     const disk = readDisk(t.file);
@@ -218,13 +311,13 @@ test("put 只更新内存；save 落盘为 version=1 且 variants[signature] 形
 
     const reloaded = new MetadataStore({ file: t.file });
     reloaded.load();
-    assert.deepEqual(reloaded.get(NAME, sig), { cnSummary: "发布微博", cnKeywords: ["发微博", "发博文"] });
+    assert.deepEqual(reloaded.get(NAME, sig), { cnSummary: "发布微博", cnKeywords: ["发微博", "发博文"], enKeywords: [] });
 
     // get 返回防御性拷贝：调用方改动不得污染内存或磁盘。
     const snapshot = reloaded.get(NAME, sig);
     snapshot.cnKeywords.push("污染");
     snapshot.cnSummary = "污染";
-    assert.deepEqual(reloaded.get(NAME, sig), { cnSummary: "发布微博", cnKeywords: ["发微博", "发博文"] });
+    assert.deepEqual(reloaded.get(NAME, sig), { cnSummary: "发布微博", cnKeywords: ["发微博", "发博文"], enKeywords: [] });
   } finally {
     t.cleanup();
   }
@@ -240,8 +333,8 @@ test("put 后两个签名在内存中共存，save 后同时落盘", async () =>
     store.put(variant(NAME, sigB, "版本 B", ["发私信"]));
     await store.save();
     assert.deepEqual(Object.keys(readDisk(t.file).tools[NAME].variants).sort(), [sigA, sigB].sort());
-    assert.deepEqual(store.get(NAME, sigA), { cnSummary: "版本 A", cnKeywords: ["发微博"] });
-    assert.deepEqual(store.get(NAME, sigB), { cnSummary: "版本 B", cnKeywords: ["发私信"] });
+    assert.deepEqual(store.get(NAME, sigA), { cnSummary: "版本 A", cnKeywords: ["发微博"], enKeywords: [] });
+    assert.deepEqual(store.get(NAME, sigB), { cnSummary: "版本 B", cnKeywords: ["发私信"], enKeywords: [] });
   } finally {
     t.cleanup();
   }
@@ -310,7 +403,7 @@ test("损坏的字段类型/超长/超量关键词/非法时间安全丢弃，�
     const store = new MetadataStore({ file: t.file });
     store.load();
 
-    assert.deepEqual(store.get(NAME, goodSig), { cnSummary: "发布一条微博。", cnKeywords: ["发微博", "发布微博"] });
+    assert.deepEqual(store.get(NAME, goodSig), { cnSummary: "发布一条微博。", cnKeywords: ["发微博", "发布微博"], enKeywords: [] });
     assert.equal(store.get(NAME, otherSig), undefined);
     for (const bad of ["badTool", "types", "mixedKeywords", "tooManyKeywords", "tooLongKeyword", "tooLongSummary", "badTime", "badTimeType"]) {
       assert.equal(store.get(bad, metadataSignature(bad, "x")), undefined, `${bad} 必须被丢弃`);
@@ -366,6 +459,143 @@ test("put 拒绝非法条目；写入的关键词是防御性拷贝", () => {
     assert.equal(store.get("", sig), undefined);
     store.put({ name: NAME, signature: "bad", cnSummary: "坏签名", cnKeywords: ["词"] });
     assert.equal(store.get(NAME, "bad"), undefined);
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ============================================================
+// Task 3：enKeywords 与 schema 敏感的缓存变体
+// ============================================================
+
+test("enKeywords 随 put/get/save/load 往返；入参与返回值都是防御性拷贝", async () => {
+  const t = tempFile();
+  try {
+    const sig = metadataSignature(NAME, DESC);
+    const store = new MetadataStore({ file: t.file, now: () => NOW });
+    const english = ["post weibo status", "publish a weibo update"];
+    store.put(variant(NAME, sig, "发布微博", ["发微博"], { enKeywords: english }));
+    english.push("外部污染");
+
+    assert.deepEqual(store.get(NAME, sig), {
+      cnSummary: "发布微博",
+      cnKeywords: ["发微博"],
+      enKeywords: ["post weibo status", "publish a weibo update"],
+    }, "put 必须拷贝入参数组");
+
+    const snapshot = store.get(NAME, sig);
+    snapshot.enKeywords.push("污染");
+    snapshot.cnKeywords.push("污染");
+    assert.deepEqual(
+      store.get(NAME, sig).enKeywords,
+      ["post weibo status", "publish a weibo update"],
+      "get 必须返回拷贝",
+    );
+
+    await store.save();
+    assert.deepEqual(
+      readDisk(t.file).tools[NAME].variants[sig].enKeywords,
+      ["post weibo status", "publish a weibo update"],
+      "enKeywords 必须落盘",
+    );
+
+    const reloaded = new MetadataStore({ file: t.file });
+    reloaded.load();
+    assert.deepEqual(reloaded.get(NAME, sig), {
+      cnSummary: "发布微博",
+      cnKeywords: ["发微博"],
+      enKeywords: ["post weibo status", "publish a weibo update"],
+    }, "load 必须读回 enKeywords");
+    const roundTrip = reloaded.get(NAME, sig);
+    roundTrip.enKeywords.push("污染");
+    assert.deepEqual(
+      reloaded.get(NAME, sig).enKeywords,
+      ["post weibo status", "publish a weibo update"],
+      "读回后仍必须是拷贝",
+    );
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("旧缓存变体没有 enKeywords：仍可读，读出为空数组，兜底与落盘语义不变", async () => {
+  const t = tempFile();
+  try {
+    const legacySig = metadataSignature(NAME, DESC);
+    writeDisk(t.file, diskPayload({
+      [NAME]: {
+        variants: {
+          [legacySig]: {
+            cnSummary: "旧摘要",
+            cnKeywords: ["旧词", "发微博"],
+            lastSeen: new Date(NOW).toISOString(),
+          },
+        },
+      },
+    }));
+
+    const store = new MetadataStore({ file: t.file, now: () => NOW, logger: { warn: () => {} } });
+    store.load();
+    const expected = { cnSummary: "旧摘要", cnKeywords: ["旧词", "发微博"], enKeywords: [] };
+    assert.deepEqual(store.get(NAME, legacySig), expected, "旧变体必须可读，enKeywords 归一为空数组");
+    assert.deepEqual(store.getLatest(NAME), expected, "同名兜底同样不得因缺字段而失效");
+
+    await store.save();
+    assert.deepEqual(
+      readDisk(t.file).tools[NAME].variants[legacySig].enKeywords,
+      [],
+      "缺字段的旧变体按统一形状写回，不产生非法条目",
+    );
+    const reloaded = new MetadataStore({ file: t.file });
+    reloaded.load();
+    assert.deepEqual(reloaded.get(NAME, legacySig).enKeywords, [], "写回后仍可读");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("enKeywords 与 cnKeywords 同等校验：非数组/混入非字符串/NUL/超长/超量整条丢弃", () => {
+  const t = tempFile();
+  try {
+    const goodSig = metadataSignature(NAME, DESC);
+    const bad = {
+      nullValue: null,
+      notArray: "post weibo",
+      mixed: ["post weibo", 7],
+      nul: ["post\0weibo"],
+      tooLong: ["x".repeat(41)],
+      tooMany: Array.from({ length: 33 }, (_, i) => `keyword ${i}`),
+    };
+    const tools = {};
+    for (const [label, enKeywords] of Object.entries(bad)) {
+      const name = `bad_${label}`;
+      tools[name] = {
+        variants: { [metadataSignature(name, "x")]: diskVariant({ enKeywords }) },
+      };
+    }
+    tools[NAME] = { variants: { [goodSig]: diskVariant() } };
+    writeDisk(t.file, diskPayload(tools));
+
+    const store = new MetadataStore({ file: t.file, now: () => NOW, logger: { warn: () => {} } });
+    store.load();
+    for (const label of Object.keys(bad)) {
+      const name = `bad_${label}`;
+      assert.equal(store.get(name, metadataSignature(name, "x")), undefined, `${label} 必须整条丢弃`);
+    }
+    assert.deepEqual(store.get(NAME, goodSig), {
+      cnSummary: "发布一条微博。",
+      cnKeywords: ["发微博", "发布微博"],
+      enKeywords: [],
+    }, "合法邻居不受影响");
+
+    // put 使用同一套校验；空数组合法（表示本次没有英文同义词）。
+    for (const [label, enKeywords] of Object.entries(bad)) {
+      const name = `put_${label}`;
+      store.put(variant(name, metadataSignature(name, "x"), "合法", ["词"], { enKeywords }));
+      assert.equal(store.get(name, metadataSignature(name, "x")), undefined, `put ${label} 必须拒绝`);
+    }
+    store.put(variant("put_empty", metadataSignature("put_empty", "x"), "合法", ["词"], { enKeywords: [] }));
+    assert.deepEqual(store.get("put_empty", metadataSignature("put_empty", "x")).enKeywords, []);
   } finally {
     t.cleanup();
   }
@@ -485,7 +715,7 @@ test("rename 失败时 save 不 reject、不残留临时文件，内存结果仍
     } finally {
       fs.promises.rename = originalRename;
     }
-    assert.deepEqual(store.get(NAME, sig), { cnSummary: "发布一条微博。", cnKeywords: ["发微博", "发布微博"] });
+    assert.deepEqual(store.get(NAME, sig), { cnSummary: "发布一条微博。", cnKeywords: ["发微博", "发布微博"], enKeywords: [] });
     assert.ok(warnings.some((m) => m.includes("写入元数据缓存失败")));
     assert.equal(fs.existsSync(observedTmp), false, "失败后临时文件必须清理");
   } finally {
@@ -844,32 +1074,36 @@ test("getLatest 返回同名 lastSeen 最新的变体（防御性拷贝）；不
   try {
     const sigA = metadataSignature(NAME, DESC);
     const sigB = metadataSignature(NAME, "Send a direct message.");
-    // 时间规则与字典序规则必须给出不同结果：lastSeen 较新的变体 B 恰好有
-    // 字典序更大的签名（实测 sigA < sigB）。若实现只比签名字典序，会错选 A。
-    assert.ok(sigA < sigB, "fixture 前置：本用例要求字典序较大者恰好是 lastSeen 较新者");
+    assert.notEqual(sigA, sigB);
+    // 两条规则必须给出不同结果，但不依赖哈希的字面序：先按实际字典序确定
+    // 哪个签名更大，再让「lastSeen 较新者」恰好是字典序更大者。若实现只比
+    // 签名字典序，就会错选旧变体。
+    const sigLow = sigA < sigB ? sigA : sigB;
+    const sigHigh = sigA < sigB ? sigB : sigA;
     writeDisk(t.file, diskPayload({
       [NAME]: {
         variants: {
-          [sigA]: diskVariant({
+          [sigLow]: diskVariant({
             cnSummary: "旧变体",
             cnKeywords: ["旧词"],
             lastSeen: new Date(NOW - DAY).toISOString(),
           }),
-          [sigB]: diskVariant({ cnSummary: "新变体", cnKeywords: ["新词"] }),
+          [sigHigh]: diskVariant({ cnSummary: "新变体", cnKeywords: ["新词"] }),
         },
       },
     }));
     const store = new MetadataStore({ file: t.file });
     store.load();
 
-    assert.deepEqual(store.getLatest(NAME), { cnSummary: "新变体", cnKeywords: ["新词"] },
+    assert.deepEqual(store.getLatest(NAME), { cnSummary: "新变体", cnKeywords: ["新词"], enKeywords: [] },
       "getLatest 必须按 lastSeen 选最新变体，而非签名字典序");
 
     // 防御性拷贝：调用方改动不得污染内存。
     const snapshot = store.getLatest(NAME);
     snapshot.cnKeywords.push("污染");
     snapshot.cnSummary = "污染";
-    assert.deepEqual(store.getLatest(NAME), { cnSummary: "新变体", cnKeywords: ["新词"] });
+    snapshot.enKeywords.push("污染");
+    assert.deepEqual(store.getLatest(NAME), { cnSummary: "新变体", cnKeywords: ["新词"], enKeywords: [] });
 
     assert.equal(store.getLatest("no_such_tool"), undefined, "不存在的工具返回 undefined");
     assert.equal(store.getLatest(""), undefined, "空名字非法");
@@ -886,20 +1120,22 @@ test("getLatest：lastSeen 较新但签名字典序更小的变体必须胜出�
   try {
     const sigA = metadataSignature(NAME, DESC);
     const sigB = metadataSignature(NAME, "Send a direct message.");
-    // 反向 fixture：lastSeen 最新的变体 A 拥有字典序最小的签名。
-    // 「比 lastSeen」选 A；「比签名字典序」选 B——只有正确实现才通过。
-    assert.ok(sigA < sigB, "fixture 前置：字典序较大者为 B");
+    assert.notEqual(sigA, sigB);
+    // 反向 fixture：lastSeen 最新的变体拥有字典序**最小**的签名。
+    // 「比 lastSeen」选时间最新者；「比签名字典序」选另一条——只有正确实现才通过。
+    const sigLow = sigA < sigB ? sigA : sigB;
+    const sigHigh = sigA < sigB ? sigB : sigA;
     writeDisk(t.file, diskPayload({
       [NAME]: {
         variants: {
-          [sigA]: diskVariant({ cnSummary: "时间最新", cnKeywords: ["新词"], lastSeen: new Date(NOW).toISOString() }),
-          [sigB]: diskVariant({ cnSummary: "字典序最大", cnKeywords: ["旧词"], lastSeen: new Date(NOW - 10 * DAY).toISOString() }),
+          [sigLow]: diskVariant({ cnSummary: "时间最新", cnKeywords: ["新词"], lastSeen: new Date(NOW).toISOString() }),
+          [sigHigh]: diskVariant({ cnSummary: "字典序最大", cnKeywords: ["旧词"], lastSeen: new Date(NOW - 10 * DAY).toISOString() }),
         },
       },
     }));
     const store = new MetadataStore({ file: t.file, now: () => NOW });
     store.load();
-    assert.deepEqual(store.getLatest(NAME), { cnSummary: "时间最新", cnKeywords: ["新词"] },
+    assert.deepEqual(store.getLatest(NAME), { cnSummary: "时间最新", cnKeywords: ["新词"], enKeywords: [] },
       "lastSeen 最新者必须胜出，即使其签名字典序最小");
   } finally {
     t.cleanup();
@@ -931,7 +1167,7 @@ test("getLatest 不刷新任何 lastSeen；并列时确定性；过期回收语�
     // 并列按签名十六进制字典序取较大者；测试按同一规则推算期望值。
     const expectedSummary = sigA > sigB ? "变体 A" : "变体 B";
     const expectedKeywords = sigA > sigB ? ["词A"] : ["词B"];
-    assert.deepEqual(first, { cnSummary: expectedSummary, cnKeywords: expectedKeywords });
+    assert.deepEqual(first, { cnSummary: expectedSummary, cnKeywords: expectedKeywords, enKeywords: [] });
 
     // save() 串行链内含 prune：陈旧兜底变体不得被 save 写回磁盘，同时
     // save 内部的回收也把它们从内存清掉——这是既有回收语义，不是兜底刷新。

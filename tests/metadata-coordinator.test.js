@@ -24,6 +24,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { MetadataStore, metadataSignature } from "../lib/search-metadata.js";
+import { extractSchemaSearch } from "../lib/schema-search.js";
 import { MetadataCoordinator } from "../lib/metadata-coordinator.js";
 
 const NAME = "mcp__weibo__weibo_post_status";
@@ -56,7 +57,7 @@ function agent(id = "agent-a", config = { provider: "deepseek", model: "deepseek
   return { session: { id, requestHeader: () => ({ config }) } };
 }
 
-/** 从提示词还原本批工具（name + signature），供 mock 模型按批作答。 */
+/** 从提示词还原本批工具（name + signature + canonical schema），供 mock 模型按批作答。 */
 function promptTools(options) {
   const text = options.messages[0].content[0].text;
   const tools = [];
@@ -68,8 +69,14 @@ function promptTools(options) {
       tools.push(current);
       continue;
     }
-    const signature = current && /^  signature: ([0-9a-f]{64})$/.exec(line);
-    if (signature) current.signature = signature[1];
+    if (!current) continue;
+    const signature = /^  signature: ([0-9a-f]{64})$/.exec(line);
+    if (signature) {
+      current.signature = signature[1];
+      continue;
+    }
+    const schema = /^  schema: (.*)$/.exec(line);
+    if (schema) current.schemaText = schema[1];
   }
   return tools;
 }
@@ -80,6 +87,7 @@ function item(t, overrides = {}) {
     signature: t.signature,
     cnSummary: `摘要：${t.name}`,
     cnKeywords: ["发微博", "发布微博"],
+    enKeywords: ["post weibo status", "publish a weibo update"],
     ...overrides,
   };
 }
@@ -281,6 +289,7 @@ test("当前签名命中时优先当前词表且不重复排队；生成后立�
   assert.deepEqual(h.store.get(NAME, currentSig), {
     cnSummary: `摘要：${NAME}`,
     cnKeywords: ["发微博", "发布微博"],
+    enKeywords: ["post weibo status", "publish a weibo update"],
   });
   const third = coordinator.resolveEntries([current], { ctx: h.ctx, agent: agent() });
   assert.equal(third[0].cnSummary, `摘要：${NAME}`, "生成后当前签名结果覆盖旧兜底");
@@ -316,6 +325,7 @@ test("连续搜索与两个 Agent 的相同 name+signature 只调用一次模型
   assert.deepEqual(h.store.get(e.name, sig), {
     cnSummary: `摘要：${e.name}`,
     cnKeywords: ["发微博", "发布微博"],
+    enKeywords: ["post weibo status", "publish a weibo update"],
   });
   coordinator.dispose();
   h.cleanup();
@@ -923,5 +933,150 @@ test("旧变体兜底不得刷新旧变体 lastSeen（回收语义不变）", as
   // 卸载后用固定 now 读旧变体：若被兜底刷新过，40 天后仍不会被 prune 判陈旧。
   const pruned = h.store.prune();
   assert.equal(pruned, 0, "旧变体不得因兜底而刷新 lastSeen");
+  h.cleanup();
+});
+
+// ---------------------------------------------------------------------------
+// Task 3：enKeywords 与 schema 敏感的签名
+// ---------------------------------------------------------------------------
+
+test("resolveEntries 立即附加缓存里的 enKeywords，入参与返回值互不污染", () => {
+  const h = harness();
+  const e = entry();
+  const sig = metadataSignature(e.name, e.description);
+  h.store.put({
+    name: e.name,
+    signature: sig,
+    cnSummary: "发布微博。",
+    cnKeywords: ["发微博"],
+    enKeywords: ["publish a weibo update"],
+  });
+  const coordinator = h.make();
+  const out = coordinator.resolveEntries([e], { ctx: h.ctx, agent: agent() });
+  assert.deepEqual(out[0].enKeywords, ["publish a weibo update"]);
+  assert.deepEqual(out[0].cnKeywords, ["发微博"]);
+  out[0].enKeywords.push("污染");
+  assert.deepEqual(
+    h.store.get(e.name, sig).enKeywords,
+    ["publish a weibo update"],
+    "装饰必须返回防御性拷贝",
+  );
+  assert.deepEqual(e, { name: NAME, description: DESC }, "入参不得被修改");
+  assert.equal(h.calls.length, 0, "当前签名命中不触发模型");
+  coordinator.dispose();
+  h.cleanup();
+});
+
+test("签名包含 canonical schemaText：语义变化重新生成，键重排命中缓存", async () => {
+  const h = harness();
+  const coordinator = h.make();
+  const description = "Convert an office document.";
+  const parameters = {
+    type: "object",
+    properties: { format: { type: "string", enum: ["pdf"] }, target: { type: "string" } },
+  };
+  const reordered = {
+    properties: { target: { type: "string" }, format: { enum: ["pdf"], type: "string" } },
+    type: "object",
+  };
+  const schemaText = extractSchemaSearch(parameters).text;
+  assert.equal(
+    extractSchemaSearch(reordered).text,
+    schemaText,
+    "fixture 前置：键重排必须得到同一 canonical 文本",
+  );
+  const changed = extractSchemaSearch({
+    ...parameters,
+    properties: { ...parameters.properties, format: { type: "string", enum: ["pdf", "csv"] } },
+  }).text;
+
+  coordinator.resolveEntries([{ ...entry(NAME, description), schemaText }], { ctx: h.ctx, agent: agent() });
+  await coordinator.idle();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].tools[0].schemaText, schemaText, "提示词必须携带 canonical schemaText");
+  assert.equal(
+    h.calls[0].tools[0].signature,
+    metadataSignature(NAME, description, schemaText),
+    "签名必须绑定 schemaText",
+  );
+
+  // 仅键重排：同一签名 → 命中缓存，不重新生成。
+  const same = coordinator.resolveEntries(
+    [{ ...entry(NAME, description), schemaText: extractSchemaSearch(reordered).text }],
+    { ctx: h.ctx, agent: agent() },
+  );
+  assert.equal(h.calls.length, 1, "键重排不得触发生成");
+  assert.equal(same[0].cnSummary, `摘要：${NAME}`, "键重排命中当前签名缓存");
+
+  // schema 语义变化：签名变化 → 旧变体只兜底召回，当前签名重新排队。
+  const changedOut = coordinator.resolveEntries(
+    [{ ...entry(NAME, description), schemaText: changed }],
+    { ctx: h.ctx, agent: agent() },
+  );
+  assert.equal(changedOut[0].cnSummary, `摘要：${NAME}`, "旧变体只作召回兜底");
+  assert.equal(h.calls.length, 2, "schema 语义变化必须重新生成");
+  await coordinator.idle();
+  assert.ok(
+    h.store.get(NAME, metadataSignature(NAME, description, changed)),
+    "新签名的生成结果必须落库",
+  );
+  coordinator.dispose();
+  h.cleanup();
+});
+
+test("生成的 enKeywords 同时落库与落盘；模型漏字段时整批失败且不写缓存", async () => {
+  const h = harness();
+  const coordinator = h.make();
+  coordinator.resolveEntries([entry()], { ctx: h.ctx, agent: agent() });
+  await coordinator.idle();
+  const sig = metadataSignature(NAME, DESC);
+  assert.deepEqual(h.store.get(NAME, sig).enKeywords, ["post weibo status", "publish a weibo update"]);
+  assert.deepEqual(diskVariant(h.file, NAME, sig).enKeywords, ["post weibo status", "publish a weibo update"]);
+  coordinator.dispose();
+  h.cleanup();
+
+  // Task 3 之前的老提示词输出没有 enKeywords：整批丢弃，不写缓存，不抛到调用方。
+  const broken = harness({
+    llmResolver: (options) => textChunks(
+      validOutput(promptTools(options), { item: (t) => ({ ...item(t), enKeywords: undefined }) }),
+    ),
+  });
+  const brokenCoordinator = broken.make();
+  assert.doesNotThrow(() => brokenCoordinator.resolveEntries([entry()], { ctx: broken.ctx, agent: agent() }));
+  await brokenCoordinator.idle();
+  assert.equal(broken.store.get(NAME, metadataSignature(NAME, DESC)), undefined, "缺字段不得产生成功缓存");
+  assert.ok(broken.log.warnings.some((line) => /失败/.test(line)), "失败必须去重告警");
+  brokenCoordinator.dispose();
+  broken.cleanup();
+});
+
+test("缓存缺 enKeywords 时不得伪造该字段（旧 store / 桩实现兼容）", () => {
+  const h = harness();
+  const e = entry();
+  h.store.get = () => ({ cnSummary: "旧摘要", cnKeywords: ["旧词"] });
+  const coordinator = h.make();
+  const out = coordinator.resolveEntries([e], { ctx: h.ctx, agent: agent() });
+  assert.equal(out[0].cnSummary, "旧摘要");
+  assert.deepEqual(out[0].cnKeywords, ["旧词"]);
+  assert.equal(out[0].enKeywords, undefined, "缺失的英文同义词不得被凭空构造");
+  coordinator.dispose();
+  h.cleanup();
+});
+
+test("旧缓存变体无 enKeywords 仍可兜底装饰，且当前签名照常生成", async () => {
+  const h = harness();
+  const oldSig = metadataSignature(NAME, "Old description.");
+  h.store.put({ name: NAME, signature: oldSig, cnSummary: "旧摘要", cnKeywords: ["旧词"] });
+  const coordinator = h.make();
+  const out = coordinator.resolveEntries([entry()], { ctx: h.ctx, agent: agent() });
+  assert.equal(out[0].cnSummary, "旧摘要");
+  assert.deepEqual(out[0].enKeywords, [], "旧变体读出为空数组，不阻断装饰");
+  assert.equal(h.calls.length, 1, "旧变体兜底不得跳过当前签名生成");
+  await coordinator.idle();
+  assert.deepEqual(
+    h.store.get(NAME, metadataSignature(NAME, DESC)).enKeywords,
+    ["post weibo status", "publish a weibo update"],
+  );
+  coordinator.dispose();
   h.cleanup();
 });
