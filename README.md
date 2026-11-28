@@ -328,31 +328,62 @@ profile 直接 import 开发目录，源码一保存就通过 HMR 作用于线�
 
 **版本纪律**：打包后不得再改包内文件。要改就改源码、升版本号（patch 递增）、重新
 `npm pack`，再重装 tarball——不允许在同版本号下替换已打包的内容。本次发布版本为
-**0.3.3**（中文分词检索 + 同名旧签名词表兜底对应的插件版本；旧 `0.2.1`、`0.3.0`、
-`0.3.1`、`0.3.2` tarball 不得覆盖）。
+**0.3.4**（适配定制 core `0.2.2-rc.5.unified.1` + 官方 core 启动能力守卫；旧
+`0.2.1`、`0.3.0`、`0.3.1`、`0.3.2`、`0.3.3` tarball 不得覆盖）。
 
-**运行根前提**：本插件要求同 release train 的完整 DSH 运行根——CLI/官方 bundle/
-全部 peer 为 `0.2.2-rc.3`，定制 core 为 `0.2.2-rc.3.unified.1`。禁止把定制 core
-单独塞进旧 `0.2.2-rc.1` 安装树。CLI 版本号仍是 `0.2.2-rc.3`，而插件
-`dsh.compatibility.dsh` 下限是 `0.2.2-rc.3.unified.1`，因此安装固定 tarball 前
-必须对 `dsh-tool-registry@0.3.3` + CLI `0.2.2-rc.3` 使用官方 exact `allow-version`
-豁免；不得放宽 peer、伪造 `engines.dsh` 或全局关闭兼容门。
+**运行根前提**：本插件要求同 release train 的完整 DSH 运行根，0.3.4 起支持两条：
+
+| 运行根 | CLI / 官方 bundle / 全部 peer | 定制 core `@deepseek-ai/dsh-tools` | 装 0.3.4 是否需要 `allow-version` |
+|---|---|---|---|
+| rc.3 线 | `0.2.2-rc.3` | `0.2.2-rc.3.unified.1` | **需要**（CLI 版本号低于兼容下限） |
+| rc.5 线 | `0.2.2-rc.5` | `0.2.2-rc.5.unified.1` | **不需要** |
+
+禁止把定制 core 单独塞进旧 `0.2.2-rc.1` 安装树，也不要把 rc.5 的 core 混进 rc.3
+运行根（反之亦然）。插件 `dsh.compatibility.dsh` 区间保持
+`>=0.2.2-rc.3.unified.1 <0.3.0`：
+
+- **rc.5 运行根**：CLI `0.2.2-rc.5` 本身落在区间内，安装 `dsh-tool-registry@0.3.4`
+  **免豁免**直装；
+- **rc.3 运行根**：CLI 版本号仍是 `0.2.2-rc.3`，低于下限，安装固定 tarball 前
+  **必须**对 `dsh-tool-registry@0.3.4` + CLI `0.2.2-rc.3` 使用官方 exact
+  `allow-version` 豁免。
+
+不得放宽 peer、伪造 `engines.dsh` 或全局关闭兼容门。
+
+**rc.5 运行根安装**（无需豁免）：
 
 ```bash
 # 1. 打包（在仓库根目录）。文件名里的版本取自 package.json 的 version 字段
-npm pack                      # 产出 dsh-tool-registry-0.3.3.tgz
+npm pack                      # 产出 dsh-tool-registry-0.3.4.tgz
 
-# 2. 在隔离 profile 先登记 exact exemption；生产由主代理审查后同样执行
-dsh plugin --profile <profile> allow-version dsh-tool-registry@0.3.3 \
-  --dsh-version 0.2.2-rc.3 --accept-risk
-
-# 3. 装进 profile（tarball 路径用绝对路径）
-dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.3.3.tgz
+# 2. 装进 profile（tarball 路径用绝对路径）；运行根为 CLI 0.2.2-rc.5 +
+#    定制 core 0.2.2-rc.5.unified.1，版本区间已满足，不需要 allow-version
+dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.3.4.tgz
 
 #   `dsh plugin add` 会把包名追加进 package.json 的 dsh.profile.bundles；
 #   若没自动追加，手工在 bundles 里加一行 "dsh-tool-registry"。
 
 # 3. 在 cordis.patch.yml 里启用（顶层 id 必须带 name）
+- id: tool-registry
+  name: dsh-tool-registry
+  config:
+    enabled: true
+```
+
+**rc.3 运行根安装**（仍需豁免）：
+
+```bash
+# 1. 打包（同上）
+npm pack                      # 产出 dsh-tool-registry-0.3.4.tgz
+
+# 2. 在隔离 profile 先登记 exact exemption；生产由主代理审查后同样执行
+dsh plugin --profile <profile> allow-version dsh-tool-registry@0.3.4 \
+  --dsh-version 0.2.2-rc.3 --accept-risk
+
+# 3. 装进 profile（tarball 路径用绝对路径）
+dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.3.4.tgz
+
+# 4. 在 cordis.patch.yml 里启用（顶层 id 必须带 name）
 - id: tool-registry
   name: dsh-tool-registry
   config:
@@ -366,7 +397,7 @@ P=~/.dsh/profiles/<profile>
 
 # 1) 依赖必须是 file: 指向 tarball，不能是 link:
 node -p "require('$P/package.json').dependencies['dsh-tool-registry']"
-# 期望：file:/abs/path/dsh-tool-registry-0.3.3.tgz
+# 期望：file:/abs/path/dsh-tool-registry-0.3.4.tgz
 # 反面：link:/Users/<you>/Development/dsh-tool-registry
 
 # 2) 实际安装路径必须在 profile 的 node_modules 里
@@ -376,7 +407,7 @@ readlink -f "$P/node_modules/dsh-tool-registry"
 
 # 3) 装进去的版本应与 tarball 文件名一致
 node -p "require('$P/node_modules/dsh-tool-registry/package.json').version"
-# 期望：0.3.3
+# 期望：0.3.4
 ```
 
 装好 tarball 后**不要再 `pnpm add link:...`**：那会把依赖改回 `link:`，等于撤销本次部署。
@@ -403,11 +434,19 @@ dsh plugin --profile <lab-profile> add link:/abs/path/dsh-tool-registry
 
 ## 兼容性与限制
 
-- **DSH 版本**：完整运行根 CLI/官方 bundle/peer 为 `0.2.2-rc.3`，定制 core
-  `@deepseek-ai/dsh-tools` 为 `0.2.2-rc.3.unified.1`；插件兼容声明为
-  `>=0.2.2-rc.3.unified.1 <0.3.0`，安装 `0.3.3` 到 CLI `0.2.2-rc.3` 需官方
-  exact `allow-version`。依赖 `tools.catalog(scope)`、
-  `tools.restrict({ includeOwn: true })`、`agent.ctx`、`NativeToolExecutor` 导出。
+- **DSH 版本**：支持两条完整运行根——CLI/官方 bundle/全部 peer 为 `0.2.2-rc.3` +
+  定制 core `0.2.2-rc.3.unified.1`，或 `0.2.2-rc.5` + `0.2.2-rc.5.unified.1`。
+  插件兼容声明仍为 `>=0.2.2-rc.3.unified.1 <0.3.0`：rc.5 运行根直接满足、装
+  `0.3.4` 免豁免；rc.3 运行根需官方 exact `allow-version`。依赖
+  `tools.catalog(scope)`、`tools.restrict({ includeOwn: true })`、`agent.ctx`、
+  `NativeToolExecutor` 导出。
+- **官方 core 启动即报错（0.3.4 起的能力守卫）**：`apply()` 在 `enabled` 判定后
+  立刻探测 `ctx.tools.catalog` 与 `ctx.tools.restrict`。官方 core 上两者不具备
+  （没有 `catalog()`；`restrict()` 不认 `includeOwn`，会静默只门控继承层），
+  插件直接抛出可读错误，说明需要 unified 定制 core
+  ≥`0.2.2-rc.3.unified.1`——不会拖到首个会话才 `TypeError`，也不会让 own 层
+  Team/MCP 工具静默漏出准入。插件停用（`enabled: false`）时保持惰性，不探测、
+  不报错。
 - **PTC 可共存**：executor 自动检测保证插件不覆盖任何已有 executor（含 PTC）。
   root 是 PTC 时插件不接管，`run_code` 照常出现；root 没有任何 executor 时插件才
   补 native delegate。
@@ -538,6 +577,7 @@ node --unhandled-rejections=strict --test tests/*.test.js   # 严格未处理拒
 | `tests/integration.test.js` | 27 | 分页（limit 1–50/offset/nextOffset）、无协调器直装网关的完全本地检索（llm 抛错桩零调用、无缓存落盘）、双字段/旧字段兼容、越界与无匹配提示区分、**中文 query → tool_search 命中 → tool_activate → mock 执行**（read/bash/grep/holdout 四条）、动态工具不被静态中文词表污染 |
 | `tests/scope-conflict.test.js` | 14 | Agent 层工具与网关的作用域冲突：双向安装顺序、同名覆盖、反复 sync 幂等、准入刷新失败不 fail-open、安装失败完整回退、`sync(ctx)` 仅一份的防复发断言、manifest 死代码断言 |
 | `tests/own-admission.test.js` | 11 | 统一准入：own Team/MCP 检索激活执行、reserved/run_code、动态增删、同名覆盖、resume、双向安装（2 项）、dispose/HMR、旧 allow 含 reserved、PTC/executor 不接管、运行时版本与 realpath |
+| `tests/core-guard.test.js` | 5 | **启动能力守卫（0.3.4 新增）**：官方 core（无 `catalog` / 不认 `includeOwn`）启用即抛错且信息指明 unified 定制 core ≥`0.2.2-rc.3.unified.1`、`catalog` 或 `restrict` 缺一都拒绝、`tools` 缺失时信息仍可读、停用时保持惰性不探测、定制 core 上放行 |
 
 集成测试直接加载真实的 `@deepseek-ai/dsh-tools` / `dsh-system-prompt` / `dsh-scope`，
 进程内运行。无协调器直装网关的集成测试保持完全本地：不联网、llm 抛错桩被调用
