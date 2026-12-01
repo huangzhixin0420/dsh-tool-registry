@@ -1,7 +1,7 @@
 {
   "name": "dsh-tool-registry",
-  "version": "0.3.5",
-  "description": "DSH 工具按需加载：工具默认不进入模型上下文，模型通过 tool_search 检索、tool_activate 激活后才可调用；检索覆盖名称、描述与参数 schema 的中英双语说法。",
+  "version": "0.7.2",
+  "description": "DSH 工具按需加载：默认不占模型上下文，tool_search 检索、tool_activate 激活后才可调用。0.7.2 起内置四个纯本地向量预设（384/512/768/1024 维），默认 512 维 BGE-small 中文；四个模型缺失时都可在卡片上按固定 manifest 一键下载（Range 续传、SHA-256、真实维度自检），不依赖云端推理。",
   "keywords": [
     "deepseek-harness",
     "dsh",
@@ -48,8 +48,7 @@
     "client": {
       "platform": "web",
       "inject": [
-        "@deepseek-ai/dsh-client-ui-settings",
-        "@deepseek-ai/dsh-client-ui-plugin-manager"
+        "@deepseek-ai/dsh-client-ui-settings"
       ]
     },
     "compatibility": {

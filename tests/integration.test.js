@@ -706,13 +706,12 @@ test("审查跟进：package.json 的 dsh.client 声明设置页的客户端模�
     client.inject.includes("@deepseek-ai/dsh-client-ui-settings"),
     "dsh.client.inject 必须包含 @deepseek-ai/dsh-client-ui-settings（configForms 服务提供方）",
   );
-  // 第二个根因：表单注册到插件详情页的 plugins.item 插槽，该插槽由
-  // @deepseek-ai/dsh-client-ui-plugin-manager 的客户端模块渲染。若不声明
-  // 该包为装载依赖，浏览器 runner 不保证 plugin-manager 先装载，
-  // 详情页 renderSlot("plugins.item", ...) 拿不到任何条目，表单仍不显示。
-  // 与官方 settings-shell 的 inject 声明一致（settings + plugin-manager）。
-  assert.ok(
+  // 0.6.0 纯本地页面：只依赖主设置宿主；不再读写凭据，因此 api-remotes
+  // 不是装载依赖。声明必须精确，多一个少一个都会让 runner 装载顺序出错。
+  assert.deepEqual(client.inject, ["@deepseek-ai/dsh-client-ui-settings"]);
+  assert.equal(
     client.inject.includes("@deepseek-ai/dsh-client-ui-plugin-manager"),
-    "dsh.client.inject 必须包含 @deepseek-ai/dsh-client-ui-plugin-manager（plugins.item 插槽渲染方）",
+    false,
+    "迁移到主设置后不应再预载 plugin-manager",
   );
 });

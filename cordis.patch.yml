@@ -1,10 +1,13 @@
 # 标准 DSH bundle 入口；安装器据此挂载 Cordis 插件。
 # 默认关闭：按需加载会改变模型可见的工具集，需要显式启用。
-# enabled 的值与 index.js 的 Config 默认值一致；Task 4 配置有
-# enabled / autoMetadata 两个布尔字段，autoMetadata 默认开启。
+# 配置默认值与 index.js 的 Config 一致：enabled 默认关闭（需显式启用），
+# autoMetadata 默认开启，vectorSearch 默认关闭（关闭时零向量请求）。
+# 向量模型预设由主设置「工具检索」写入（vectorPreset / vectorBaseURL /
+# vectorModel / vectorTimeoutMs），0.7.0 纯本地默认 512 维 bge-small，四个模型缺失时都可在卡片显式下载。
 - insert:
     - id: tool-registry
       name: dsh-tool-registry
       config:
         enabled: false
         autoMetadata: true
+        vectorSearch: false

@@ -68,6 +68,8 @@ test("插件停用时保持惰性：官方 core 上不探测、不抛错", () =>
 
 test("定制 core 上守卫放行，apply 不因能力探测失败", async () => {
   const ctx = new Context();
+  ctx.provide("webServer", { register: () => () => {} });
+  ctx.provide("connection", { requestRejection: () => undefined });
   await ctx.plugin(SystemPrompt);
   await ctx.plugin(ToolsService);
   assert.equal(typeof ctx.tools.catalog, "function", "运行时必须是定制 core");

@@ -75,6 +75,23 @@
  * 只激活 bash」，末页 footer 保留一句同义短提醒。**只改提示文本，不改检索与激活
  * 逻辑**——不注入系统提示，准入/分页/排序行为与 0.2.2 完全一致。
  *
+ * 向量检索（0.4.0，默认关闭）：DSH 当前 checkout 没有可复用的 embedding/向量能力
+ * （全仓无 `v1/embeddings` / `embeddingModel` / `vectorSearch` / `cosineSimilarity`），
+ * 因此按 **OpenAI 兼容 embeddings 接口**实现（`lib/embeddings.js`），端点/模型/密钥
+ * 全部来自配置（`vectorSearch` / `vectorBaseURL` / `vectorModel` / `vectorApiKey` /
+ * `vectorApiKeyEnv` / `vectorTimeoutMs`）；`vectorPreset` 只是设置页的选卡提示，
+ * 不参与检索。`vectorSearch=false` 时插件不解析向量
+ * 路径、不构造客户端、不发任何请求，检索行为与旧版本逐字相同。
+ *
+ * 开启后：工具向量按 `name + 描述 + canonical 参数 schema + 模型名` 的内容签名
+ * **增量维护**并缓存到 `$DSH_HOME/storages/tool-registry/tool-vectors.json`
+ * （后台单飞批处理，最多 32 个/批、一次一批；成功后先内存再原子落盘）；`tool_search`
+ * 对非空查询等待一次**有界**查询 embedding（超时 → 降级），再按 `lib/vector-search.js`
+ * 的确定性 RRF 规则与关键词结果融合——关键词零命中时可由向量补足，关键词结果
+ * 只新增或确定性重排，绝不删除。未配置/无索引/熔断/请求失败一律降级为关键词检索
+ * 并记去重告警：`tool_search` 不会因向量链路失败而整体失败。公开返回结构
+ * （`hits/total/offset/nextOffset`）与命中字段完全不变。
+ *
  * 源码核实（定制 core 0.2.2-rc.3.unified.1 / .unified.2 与 0.2.2-rc.5.unified.1）：
  * - `catalog(scope)` 返回近者覆盖后的注册全集；unified.2 起投影为模型可见字段
  *   （`name` / `description` / `parameters`，不含执行与展示回调，`parameters`
@@ -107,6 +124,19 @@ import z from "@deepseek-ai/schemastery";
 import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { readConfig } from "./lib/catalog.js";
+import { EmbeddingClient } from "./lib/embeddings.js";
+import { VectorStore } from "./lib/vector-index.js";
+import { VectorSearchCoordinator, fuseVectorCandidates } from "./lib/vector-search.js";
+import { ModelDownloadManager } from "./lib/model-downloader.js";
+import { registerModelApi } from "./lib/model-api.js";
+import {
+  DEFAULT_VECTOR_BASE_URL,
+  DEFAULT_VECTOR_MODEL,
+  DEFAULT_VECTOR_TIMEOUT_MS,
+  isVectorConfigured,
+  readVectorConfig,
+} from "./lib/vector-config.js";
+import { DEFAULT_VECTOR_PRESET } from "./lib/vector-presets.js";
 import { MetadataCoordinator } from "./lib/metadata-coordinator.js";
 import { MetadataStore } from "./lib/search-metadata.js";
 import { restoreActivated } from "./lib/activation-history.js";
@@ -133,7 +163,7 @@ const ENGLISH_METADATA_FIELDS = Object.freeze(["enKeywords"]);
 export const name = "dsh-tool-registry";
 
 /** 依赖的 DSH 服务。 */
-export const inject = ["agents", "tools", "systemPrompt"];
+export const inject = ["agents", "tools", "systemPrompt", "webServer", "connection"];
 
 /** 目录工具自身的名字；它们不参与代理，也不受激活状态影响。 */
 export const CATALOG_TOOL_NAMES = Object.freeze(["tool_search", "tool_activate"]);
@@ -202,6 +232,121 @@ function decorateEntries(entries, resolved, fields, logger) {
 }
 
 /**
+ * 在 root 上构造本实例专属的向量存储、embedding 客户端与检索协调器。
+ *
+ * 调用条件由 `apply()` 决定：`enabled=false` 或 `vectorSearch=false` 时**根本不
+ * 调用本函数**，因此向量缓存路径（`dshHomePath()`）、文件读写、凭据服务查询与
+ * 任何网络依赖都零访问——关闭开关就是彻底关闭。
+ *
+ * 构造一律 fail-open：路径解析、store、客户端、协调器任一异常只记 warning 并
+ * 返回 `undefined`，网关回落纯关键词检索，`tool_search` 照常可用。`load()` 的
+ * 异常单独记录（按空索引继续），不连带丢掉后台索引维护与卸载清理。
+ *
+ * 密钥不在这里解析：`EmbeddingClient` 每次请求现取（字面配置 → 凭据服务 →
+ * 环境变量），所以凭据轮换无需重启插件，构造期也不读任何秘密。
+ *
+ * @param {object} ctx - root 插件上下文。
+ * @param {{baseURL: string, model: string, apiKey: string, apiKeyEnv: string, timeoutMs: number}} settings - 规范化后的向量配置。
+ * @returns {{store: VectorStore, coordinator: VectorSearchCoordinator} | undefined} 运行时就绪则返回。
+ */
+function createVectorRuntime(ctx, settings) {
+  try {
+    const file = dshHomePath("storages", "tool-registry", "tool-vectors.json");
+    const store = new VectorStore({ file, model: settings.model, logger: ctx.logger });
+    try {
+      store.load();
+    } catch (error) {
+      ctx.logger?.warn?.(
+        `dsh-tool-registry: 向量索引初始化失败，按空索引继续：${error?.message ?? String(error)}`,
+      );
+    }
+    // 凭据服务可选：`ctx.get()` 不触发 inject 依赖，官方/隔离环境没有该服务时
+    // 客户端自动回落到环境变量或「不带鉴权头」。
+    let credentials;
+    try {
+      credentials = ctx.get?.("credentials");
+    } catch {
+      credentials = undefined;
+    }
+    const client = new EmbeddingClient({
+      baseURL: settings.baseURL,
+      model: settings.model,
+      apiKey: settings.apiKey,
+      apiKeyEnv: settings.apiKeyEnv,
+      credentials,
+      env: process.env,
+      timeoutMs: settings.timeoutMs,
+    });
+    const coordinator = new VectorSearchCoordinator({ store, client, logger: ctx.logger });
+    return { store, coordinator };
+  } catch (error) {
+    ctx.logger?.warn?.(
+      `dsh-tool-registry: 向量检索初始化失败，已降级为关键词检索：${error?.message ?? String(error)}`,
+    );
+    return undefined;
+  }
+}
+
+/**
+ * 取本次查询的向量候选并融合；任何异常都回退关键词结果。
+ *
+ * 这是 `tool_search` 与向量协调器之间唯一的接缝：协调器返回空候选（未配置、
+ * 无索引、熔断、查询 embedding 失败）时原样返回关键词结果；有候选时按
+ * `lib/vector-search.js` 的确定性 RRF 规则融合。向量链路的所有失败都已在协调器
+ * 内记过告警，这里再兜一层 try/catch，保证 `tool_search` 永不因向量而 reject。
+ *
+ * @param {object} coordinator 向量协调器。
+ * @param {Array<object>} entries 实时目录条目。
+ * @param {Array<object>} searchable 已按查询语言装饰过的条目。
+ * @param {Array<object>} keywordHits 关键词命中。
+ * @param {string} query 查询串。
+ * @param {{warn?: (message: string) => void}} [logger] 插件日志。
+ * @returns {Promise<Array<object>>} 融合后的命中（失败时就是 keywordHits）。
+ */
+async function fuseWithVectors(coordinator, entries, searchable, keywordHits, query, logger) {
+  try {
+    const result = await coordinator.search(entries, query);
+    if (!result || !Array.isArray(result.candidates) || result.candidates.length === 0) return keywordHits;
+    const entriesByName = new Map(searchable.map((entry) => [entry.name, entry]));
+    return fuseVectorCandidates(keywordHits, result.candidates, entriesByName);
+  } catch (error) {
+    logger?.warn?.(`dsh-tool-registry: 向量检索失败，已降级为关键词检索：${error?.message ?? String(error)}`);
+    return keywordHits;
+  }
+}
+
+/**
+ * 判断 Loader 报告的变化路径是否命中行为字段。
+ * @param {unknown} paths `loader/volatile-update` 的路径数组（如 `[["vectorSearch"]]`）。
+ * @returns {boolean} 是否至少命中一个行为字段。
+ */
+export function touchesBehaviorFields(paths) {
+  if (!Array.isArray(paths)) return false;
+  return paths.some((path) => Array.isArray(path) && path.length > 0 && BEHAVIOR_FIELDS.includes(path[0]));
+}
+
+/**
+ * 行为字段：变化会重建插件运行时（向量/元数据/网关）。
+ *
+ * 这些字段**必须保持 `.volatile()`**：DSH 0.2.2-rc.5 的
+ * `dsh-settings/lib/index.js:507` 对非 volatile 路径直接抛
+ * `Config field "..." is not volatile`，设置页保存会失败。volatile 的语义是
+ * 「Loader 不重启插件、原地更新 ref」；本插件监听 `loader/volatile-update`，
+ * 只要变化的路径命中这些字段，就主动 `ctx.fiber.restart()`，把「原地更新」
+ * 升级成一次真正的 dispose + apply（3080 进程/PID 不变，配置即时生效）。
+ */
+export const BEHAVIOR_FIELDS = Object.freeze([
+  "enabled",
+  "autoMetadata",
+  "vectorSearch",
+  "vectorBaseURL",
+  "vectorModel",
+  "vectorApiKey",
+  "vectorApiKeyEnv",
+  "vectorTimeoutMs",
+]);
+
+/**
  * 插件配置。
  */
 export const Config = z.object({
@@ -211,6 +356,29 @@ export const Config = z.object({
    * `enKeywords`）；默认开启。关闭后完全本地：连 dshHomePath()、缓存读写与 LLM
    * 后台任务都不访问；开启时搜索热路径仍零等待。 */
   autoMetadata: z.boolean().default(true).volatile(),
+  /** 是否启用向量检索；**默认关闭**。关闭时插件完全不解析向量存储路径、
+   * 不构造向量客户端、不发起任何 embedding 请求，检索行为与旧版本逐字相同。 */
+  vectorSearch: z.boolean().default(false).volatile(),
+  /** 本机 OpenAI 兼容 embeddings 服务基址；0.6.0 默认 18888 本地服务，
+   * 实际请求 `{vectorBaseURL}/embeddings`。服务必须按 `model` 路由到本地模型。 */
+  vectorBaseURL: z.string().default(DEFAULT_VECTOR_BASE_URL).volatile(),
+  /** embedding 模型名；同时是向量缓存的隔离键（换模型即整体重算）。
+   * 默认 512 维本地 bge-small-zh-v1.5。 */
+  vectorModel: z.string().default(DEFAULT_VECTOR_MODEL).volatile(),
+  /** 字面密钥（`role('secret')`：不随设置接口回传、不进日志）。
+   * 0.6.0 纯本地默认无鉴权；字段保留用于兼容旧 patch，设置页不再展示。 */
+  vectorApiKey: z.string().role("secret").volatile(),
+  /** 凭据引用名：旧配置兼容字段；0.6.0 默认空串（本机服务无鉴权），
+   * 设置页不再展示，后端凭据解析保留但不触发。 */
+  vectorApiKeyEnv: z.string().role("credential-ref").default("").volatile(),
+  /** 单次向量请求超时（毫秒）：本机首次请求要懒加载模型，默认 30s；
+   * 超时即降级为关键词检索，不会挂死 `tool_search`。 */
+  vectorTimeoutMs: z.number().step(1).min(1).default(DEFAULT_VECTOR_TIMEOUT_MS).volatile(),
+  /** 上次点选的本地模型预设 id（`local-minilm-multilingual` /
+   * `local-bge-small-zh` / `local-bge-base-zh` / `local-bge-m3` / `custom`）。
+   * **只是展示与兼容提示**：后端仍以解析后的 `vectorBaseURL` / `vectorModel`
+   * 为准，字段被手改后设置页自动回落「自定义」。单独变化**不重建 runtime**。 */
+  vectorPreset: z.string().default(DEFAULT_VECTOR_PRESET).volatile(),
 });
 
 /**
@@ -221,8 +389,28 @@ export const Config = z.object({
  * @param {object} [options.agent] - Agent 实例。
  * @param {object} [options.metadataCoordinator] - Task 2 的可选协调器；缺省时完全
  *   不读取缓存、不调度后台任务，目录检索保持旧纯本地路径。
+ * @param {object} [options.vectorCoordinator] - 可选的向量检索协调器；缺省时
+ *   **完全不触碰向量链路**（旧行为）。传入时只对非空查询生效：先同步增量维护索引，
+ *   再等待一次有界查询 embedding，成功则按确定性 RRF 规则与关键词结果融合。
  * @returns {() => void} 卸载函数。
  */
+/**
+ * 把当前目录归一成向量索引需要的条目（与 tool_search 使用同一构造，避免两套口径）。
+ * @param {import("./lib/shadow.js").ShadowRegistry} shadows 影子注册表。
+ * @returns {Array<object>} 名称/描述/schema 检索字段。
+ */
+function catalogEntries(shadows) {
+  return [...shadows.catalogTools().entries()]
+    .map(([entryName, info]) => ({
+      name: entryName,
+      description: oneLineSummary(info.description),
+      schemaText: info.schemaText,
+      schemaAnchors: info.schemaAnchors,
+      schemaValueAnchors: info.schemaValueAnchors,
+    }))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
 export function installOnAgent(ctx, config, options = {}) {
   const tools = ctx.tools;
   const activated = new Set();
@@ -231,6 +419,9 @@ export function installOnAgent(ctx, config, options = {}) {
   // 都发生；返回值是否附加 cn* 字段由调用点在 query 分类后决定，避免英文/空查询
   // 读取这些字段。工具存在与准入始终由实时 catalog 决定。
   const metadataCoordinator = options.metadataCoordinator;
+  // 向量检索是第二个可选增强，与元数据完全解耦：缺省时搜索路径连一次函数调用
+  // 都不多（保持旧行为逐字不变）；空查询仍不触达向量链路（浏览目录不需要语义）。
+  const vectorCoordinator = options.vectorCoordinator;
   const resolveMetadata = typeof metadataCoordinator?.resolveEntries === "function"
     ? (entries) => {
       try {
@@ -347,16 +538,7 @@ export function installOnAgent(ctx, config, options = {}) {
       // schema 里，公开 hits 仍只有 name/description/activated，schema 绝不外泄。
       // `schemaAnchors` 只是「属性名 + 关键字值」的合并锚点传输契约；独立准入只
       // 消费 `schemaValueAnchors`（仅 title/enum/const/examples 的值）。
-      const live = shadows.catalogTools();
-      const entries = [...live.entries()]
-        .map(([entryName, info]) => ({
-          name: entryName,
-          description: oneLineSummary(info.description),
-          schemaText: info.schemaText,
-          schemaAnchors: info.schemaAnchors,
-          schemaValueAnchors: info.schemaValueAnchors,
-        }))
-        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      const entries = catalogEntries(shadows);
       // 先归一化并分类 query：中文只消费 cn*，非 CJK 非空查询只消费 enKeywords，
       // 空查询不装饰任何字段——三条路径互不读取对方的生成元数据。
       const query = typeof args.query === "string" ? args.query : "";
@@ -369,7 +551,14 @@ export function installOnAgent(ctx, config, options = {}) {
       const searchable = fields.length === 0
         ? entries
         : decorateEntries(entries, resolved, fields, ctx.logger);
-      const matched = trimmed.length === 0 ? entries : matchEntries(searchable, query);
+      const keywordHits = trimmed.length === 0 ? entries : matchEntries(searchable, query);
+      // 向量检索只在非空查询 + 注入了协调器时参与：协调器内部对未配置/无索引/
+      // 熔断/失败一律返回空候选，这里原样保留关键词结果（同一引用），因此关闭
+      // 或降级时的命中集与排序与旧版本完全一致。融合只会新增或确定性重排，
+      // 分页与公开 hits 结构不变。
+      const matched = trimmed.length === 0 || vectorCoordinator === undefined
+        ? keywordHits
+        : await fuseWithVectors(vectorCoordinator, entries, searchable, keywordHits, query, ctx.logger);
       const page = normalizePageArgs(args);
       const result = paginate(matched, page);
       return {
@@ -476,6 +665,20 @@ export function installOnAgent(ctx, config, options = {}) {
     "tool-registry: 工具执行委托",
   );
 
+  // 0.7.0：安装/配置热重载后主动把当前目录交给向量协调器，后台立即补索引，
+  // 不再等用户下一次 tool_search。vectorSearch=false（未注入协调器）时根本不调用，
+  // 保持零向量网络请求。回调失败只记日志，绝不阻塞 apply/目录工具安装。
+  const onCatalog = typeof options.onCatalog === "function"
+    ? options.onCatalog
+    : (typeof vectorCoordinator?.retain === "function" ? (entries) => vectorCoordinator.retain(entries) : undefined);
+  if (onCatalog !== undefined) {
+    try {
+      onCatalog(catalogEntries(shadows));
+    } catch (error) {
+      ctx.logger?.warn?.(`dsh-tool-registry: 主动向量索引调度失败，保持关键词检索：${error?.message ?? String(error)}`);
+    }
+  }
+
   return () => {
     shadows.dispose();
   };
@@ -543,6 +746,34 @@ function assertUnifiedCore(tools) {
  * @returns {void|Promise<void>} 有已存在 Agent 时返回补装完成的 Promise。
  */
 export function apply(ctx, config) {
+  // 行为字段变化 = 重建运行时。DSH Loader 对 volatile 字段只做原地 ref 更新、
+  // 不重启插件（否则设置页保存会被 dsh-settings 的 volatile 校验拒绝），所以
+  // 这里把「原地更新」升级为一次真正的插件级重启：dispose 旧 runtime/网关/
+  // listener，再用当前 config 重新 apply。PID 不变，已有 Agent 由新 apply 的
+  // startup 补装路径重新挂载。
+  let runtimeReloadQueued = false;
+  const requestRuntimeReload = () => {
+    if (runtimeReloadQueued === true) return;
+    runtimeReloadQueued = true;
+    // 等本次 settings 写入栈走完再重启，避免在 Loader 的 volatile 提交中途
+    // dispose 自己。
+    queueMicrotask(() => {
+      try {
+        const fiber = ctx?.fiber;
+        if (fiber === undefined || typeof fiber.restart !== "function") return;
+        Promise.resolve(fiber.restart()).catch((error) => {
+          ctx.logger?.warn?.(`dsh-tool-registry: 配置热重载失败，需要重启 DSH 才能生效：${error?.message ?? String(error)}`);
+        });
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-tool-registry: 配置热重载失败，需要重启 DSH 才能生效：${error?.message ?? String(error)}`);
+      }
+    });
+  };
+  if (typeof ctx?.on === "function") {
+    ctx.on("loader/volatile-update", (paths) => {
+      if (touchesBehaviorFields(paths)) requestRuntimeReload();
+    });
+  }
   const settings = readConfig(config);
   if (!settings.enabled) return;
   assertUnifiedCore(ctx.tools);
@@ -550,6 +781,39 @@ export function apply(ctx, config) {
   // dshHomePath() 都不调用，因此也没有缓存读写与 LLM 后台任务。
   const metadataRuntime = settings.autoMetadata ? createMetadataRuntime(ctx) : undefined;
   const metadataCoordinator = metadataRuntime?.coordinator;
+  // 向量检索独立开关：默认 false。关闭时这里连 readVectorConfig 之后的路径解析
+  // 都不做——不读配置里的端点、不碰向量缓存文件、不构造客户端，因此零请求。
+  const vectorSettings = readVectorConfig(config);
+  const vectorRuntime = vectorSettings.vectorSearch && isVectorConfigured(vectorSettings)
+    ? createVectorRuntime(ctx, vectorSettings)
+    : undefined;
+  // 已开启但端点/模型没配全：明确告警一次（可观测），检索保持关键词路径。
+  if (vectorSettings.vectorSearch && !isVectorConfigured(vectorSettings)) {
+    ctx.logger?.warn?.(
+      "dsh-tool-registry: 已开启向量检索但未配置 vectorBaseURL / vectorModel，保持关键词检索（不发起向量请求）",
+    );
+  }
+  const vectorCoordinator = vectorRuntime?.coordinator;
+
+  // 0.7.1 模型下载 API：webServer/connection 是 **静态 inject** 的服务，
+  // 这里直接使用注入值，不再用 ctx.get 猜测/静默跳过。rc.5 官方插件模式：
+  // ctx.webServer.register({kind,path,handler}) + ctx.connection.requestRejection(req)；
+  // 缺服务时由 Cordis 依赖解析显式阻止 apply。
+  const modelManager = new ModelDownloadManager({
+    logger: ctx.logger,
+    baseURL: vectorSettings.baseURL,
+    timeoutMs: vectorSettings.timeoutMs,
+  });
+  const webServer = ctx.webServer;
+  const connection = ctx.connection;
+  if (webServer === undefined || webServer === null || typeof webServer.register !== "function") {
+    throw new TypeError("dsh-tool-registry 需要 webServer 服务（static inject）");
+  }
+  if (connection === undefined || connection === null || typeof connection.requestRejection !== "function") {
+    throw new TypeError("dsh-tool-registry 需要 connection 服务（static inject）");
+  }
+  ctx.effect(() => registerModelApi({ webServer, connection, manager: modelManager, logger: ctx.logger }), "tool-registry: 模型下载 API");
+  ctx.effect(() => () => modelManager.dispose(), "tool-registry: 模型下载任务释放");
 
   /** 本实例装过网关的 Agent；WeakMap 不可遍历，卸载要靠它。 */
   const installed = new Set();
@@ -664,7 +928,12 @@ export function apply(ctx, config) {
         name: "tool-registry-gateway",
         inject: ["tools", "systemPrompt"],
         apply(gatewayCtx) {
-          const dispose = installOnAgent(gatewayCtx, settings, { agent, metadataCoordinator });
+          const dispose = installOnAgent(gatewayCtx, settings, {
+          agent,
+          metadataCoordinator,
+          vectorCoordinator,
+          onCatalog: vectorCoordinator === undefined ? undefined : (entries) => vectorCoordinator.retain(entries),
+        });
           gatewayCtx.effect(() => dispose, "tool-registry: 按需加载网关");
         },
       });
@@ -723,6 +992,15 @@ export function apply(ctx, config) {
         ctx.logger?.warn?.(`dsh-tool-registry: 自动元数据清理失败：${error?.message ?? String(error)}`);
       }
     }
+    // 向量协调器：取消在途 embedding、清空队列并失效旧代次；迟到结果不得写缓存。
+    // 清理失败同样只记日志，不打断网关回收。
+    if (vectorCoordinator !== undefined) {
+      try {
+        vectorCoordinator.dispose();
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-tool-registry: 向量检索清理失败：${error?.message ?? String(error)}`);
+      }
+    }
     const releasing = [];
     for (const agent of [...installed]) {
       installed.delete(agent);
@@ -742,6 +1020,47 @@ export function apply(ctx, config) {
 }
 
 export { readConfig } from "./lib/catalog.js";
+export {
+  DEFAULT_VECTOR_API_KEY_ENV,
+  DEFAULT_VECTOR_BASE_URL,
+  DEFAULT_VECTOR_MODEL,
+  DEFAULT_VECTOR_TIMEOUT_MS,
+  defaultVectorConfig,
+  isVectorConfigured,
+  readVectorConfig,
+} from "./lib/vector-config.js";
+export {
+  CUSTOM_PRESET_ID,
+  DEFAULT_VECTOR_PRESET,
+  LOCAL_EMBEDDING_BASE_URL,
+  VECTOR_PRESETS,
+  VECTOR_PRESET_IDS,
+  findVectorPreset,
+  inferVectorPreset,
+  resolveVectorPreset,
+} from "./lib/vector-presets.js";
+export { EmbeddingClient, EmbeddingError } from "./lib/embeddings.js";
+export {
+  MAX_VECTOR_DIMENSION,
+  VECTOR_CACHE_VERSION,
+  VECTOR_PRUNE_AFTER_MS,
+  VectorStore,
+  vectorDocument,
+  vectorSignature,
+} from "./lib/vector-index.js";
+export {
+  CIRCUIT_COOLDOWN_MS,
+  FUSION_RRF_K,
+  INDEX_BATCH_SIZE,
+  MAX_CONSECUTIVE_FAILURES,
+  RETRY_BASE_MS,
+  RETRY_MAX_MS,
+  VECTOR_MIN_SIMILARITY,
+  VECTOR_TOP_K,
+  VectorSearchCoordinator,
+  fuseVectorCandidates,
+  rankVectorCandidates,
+} from "./lib/vector-search.js";
 export { ShadowRegistry } from "./lib/shadow.js";
 export {
   DEFAULT_LIMIT,

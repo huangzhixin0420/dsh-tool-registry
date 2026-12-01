@@ -48,6 +48,16 @@ function makeTool(name, description = `tool ${name}`) {
   };
 }
 
+/** 0.7.1 static inject 所需的 web 服务桩；生命周期测试不实际发 HTTP。 */
+function provideWebServices(ctx) {
+  if (typeof ctx.get !== "function" || ctx.get("webServer") === undefined) {
+    ctx.provide("webServer", { register: () => () => {} });
+  }
+  if (typeof ctx.get !== "function" || ctx.get("connection") === undefined) {
+    ctx.provide("connection", { requestRejection: () => undefined });
+  }
+}
+
 /**
  * 造一个带真实服务的最小运行时。
  * @param {object} [options] - 选项。
@@ -57,6 +67,7 @@ function makeTool(name, description = `tool ${name}`) {
 async function runtime(options = {}) {
   process.env.DSH_HOME = TMP_HOME;
   const ctx = new Context();
+  provideWebServices(ctx);
   await ctx.plugin(SystemPrompt);
   await ctx.plugin(ToolsService);
   await ctx.plugin(SessionProjectionRegistry);
@@ -650,7 +661,11 @@ const REPO_ROOT = path.dirname(fileURLToPath(new URL("../index.js", import.meta.
  */
 function runMockScript(script) {
   const file = path.join(REPO_ROOT, "tests", `.task4-mock-${randomUUID()}.mjs`);
-  fs.writeFileSync(file, script);
+  // 0.7.1 起 webServer/connection 是静态 inject；子脚本里的真实 Cordis Context
+  // 也要先提供这两个服务，否则框架会等待依赖而不是执行 apply。
+  const prepared = `const provideWebServices = (ctx) => {\n  if (typeof ctx.get !== "function" || ctx.get("webServer") === undefined) ctx.provide("webServer", { register: () => () => {} });\n  if (typeof ctx.get !== "function" || ctx.get("connection") === undefined) ctx.provide("connection", { requestRejection: () => undefined });\n};\n`
+    + script.replaceAll("const ctx = new Context();", "const ctx = new Context(); provideWebServices(ctx);");
+  fs.writeFileSync(file, prepared);
   try {
     const result = spawnSync(process.execPath, ["--experimental-test-module-mocks", path.basename(file)], {
       cwd: path.join(REPO_ROOT, "tests"),
@@ -725,6 +740,7 @@ test("zero access", async (t) => {
   });
   const { apply, name, inject } = await import(spec("/index.js") + "?task4-off=1");
   const ctx = new Context();
+  provideWebServices(ctx);
   await ctx.plugin(SystemPrompt);
   await ctx.plugin(ToolsService);
   await ctx.plugin(SessionProjectionRegistry);
@@ -791,6 +807,7 @@ test("lifecycle", async (t) => {
   t.mock.module("@deepseek-ai/dsh-home-paths", { defaultExport: {}, namedExports: { dshHomePath: (...segments) => { homeSegments.push(segments); return cacheFile; }, resolveDshHome: () => process.env.DSH_HOME } });
   const { apply, name, inject } = await import(spec("/index.js") + "?task4-on=1");
   const ctx = new Context();
+  provideWebServices(ctx);
   await ctx.plugin(SystemPrompt);
   await ctx.plugin(ToolsService);
   await ctx.plugin(SessionProjectionRegistry);
@@ -861,6 +878,7 @@ test("hmr", async (t) => {
   t.mock.module("@deepseek-ai/dsh-home-paths", { defaultExport: {}, namedExports: { dshHomePath: (...p) => p.join("/"), resolveDshHome: () => process.env.DSH_HOME } });
   const { apply, name, inject } = await import(spec("/index.js") + "?task4-hmr=1");
   const ctx = new Context();
+  provideWebServices(ctx);
   await ctx.plugin(SystemPrompt);
   await ctx.plugin(ToolsService);
   await ctx.plugin(SessionProjectionRegistry);
@@ -929,6 +947,7 @@ test("fail open", async (t) => {
   t.mock.module("@deepseek-ai/dsh-home-paths", { defaultExport: {}, namedExports: { dshHomePath: (...p) => p.join("/"), resolveDshHome: () => process.env.DSH_HOME } });
   const { apply, name, inject } = await import(spec("/index.js") + "?task4-failopen=1");
   const ctx = new Context();
+  provideWebServices(ctx);
   await ctx.plugin(SystemPrompt);
   await ctx.plugin(ToolsService);
   await ctx.plugin(SessionProjectionRegistry);
@@ -954,9 +973,9 @@ test("fail open", async (t) => {
   assert.equal(result.status, 0, `子测试失败：\n${result.stdout}\n${result.stderr}`);
 });
 
-test("root inject 不新增 llm；缺 llm 的 Context 仍能启动并启用增强", async () => {
+test("root inject 固定为 agents/tools/systemPrompt/webServer/connection；不新增 llm", async () => {
   const { ctx, warnings } = await runtime();
-  assert.deepEqual(registryInject, ["agents", "tools", "systemPrompt"]);
+  assert.deepEqual(registryInject, ["agents", "tools", "systemPrompt", "webServer", "connection"]);
   assert.equal(registryInject.includes("llm"), false);
   const fiber = await loadPlugin(ctx, { enabled: true, autoMetadata: true });
   const { agent } = liveAgent(ctx, "no-llm");

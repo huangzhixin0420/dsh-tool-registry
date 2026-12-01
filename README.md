@@ -1,6 +1,6 @@
 # dsh-tool-registry
 
-DSH 工具按需加载：工具默认**不进入模型上下文**，模型通过 `tool_search` 检索目录、`tool_activate` 激活后才可调用。检索覆盖工具名称、描述、**参数 JSON Schema**（`pdf`/`csv`/`screenshot` 这类只写在参数里的能力）与**中英双语说法**（随包中文词条、内置英文别名、后台生成的双语同义词）。
+DSH 工具按需加载：工具默认**不进入模型上下文**，模型通过 `tool_search` 检索目录、`tool_activate` 激活后才可调用。检索覆盖工具名称、描述、**参数 JSON Schema**（`pdf`/`csv`/`screenshot` 这类只写在参数里的能力）与**中英双语说法**（随包中文词条、内置英文别名、后台生成的双语同义词）。0.4.0 起可选启用**向量检索**（OpenAI 兼容 embeddings，**默认关闭**）；0.5.0 起入口移到主设置「工具检索」；0.6.0 起**只支持本地向量模型**：内置 384/512/768/1024 维四个本机预设、默认 512 维 BGE-small 中文，删除云端模型/API Key/凭据依赖；0.7.0 起在卡片上**显式一键下载**缺失的本地模型权重（固定 HF commit、断点续传、SHA-256、原子发布），下载/启用前做真实维度自检；保存配置仍触发**插件级热重载**（dispose+apply，3080 进程/PID 不变），语义相近的工具也能被召回并与关键词结果按确定性规则融合。
 
 ## 为什么
 
@@ -81,9 +81,11 @@ agent/created
 
 ### `tool_search`
 
-**搜索热路径零等待**：每次调用都从实时注册全集构造目录条目（名称、描述与
-参数 schema），绝不 `await` 模型或缓存写盘；`autoMetadata=false` 时**完全本地**
-（不读缓存、不写缓存、不调 LLM），schema 词法检索照常工作。默认
+**搜索热路径零等待（向量检索关闭时）**：每次调用都从实时注册全集构造目录条目
+（名称、描述与参数 schema），绝不 `await` 模型或缓存写盘；`autoMetadata=false`
+时**完全本地**（不读缓存、不写缓存、不调 LLM），schema 词法检索照常工作。向量
+检索开启后，非空查询会额外 `await` 一次**有界**查询 embedding（受超时与熔断约束，
+详见「向量检索」一节），空查询与关闭开关时仍为零等待。默认
 `autoMetadata=true` 时，后台协调器按 `name + SHA-256 签名`（签名含规范化参数
 schema）为新增/变化工具生成中文 `cnSummary`/`cnKeywords` 与英文 `enKeywords`，
 跨 Agent 单飞，随后原子写入
@@ -140,6 +142,13 @@ schema）为新增/变化工具生成中文 `cnSummary`/`cnKeywords` 与英文 `
 与英文 `enKeywords`。中文查询只消费 `cn*`，英文查询只消费 `enKeywords`，空查询
 不装饰任何生成字段——三条路径互不读取对方的缓存字段，生成元数据只增强召回，
 不决定工具存在、可见性、执行权或输出描述。
+
+**向量检索（可选，默认关闭）**：`vectorSearch=true` 且配置了端点/模型后，工具向量
+按 `name + 描述 + canonical 参数 schema + 模型名` 的签名**增量**维护并落盘；非空
+查询再取一次查询向量，与关键词命中按确定性 RRF 规则融合（`lib/vector-search.js`）。
+向量结果**只新增命中或确定性重排，绝不删除关键词命中**；未配置、无索引、熔断、
+请求失败一律降级为关键词检索并记去重告警，`tool_search` 不会因此失败。公开返回
+结构（`hits/total/offset/nextOffset`）与命中字段与 0.3.x 逐字相同。
 
 按关键词检索工具目录，返回工具名 + 单行摘要：
 
@@ -209,6 +218,234 @@ schema）为新增/变化工具生成中文 `cnSummary`/`cnKeywords` 与英文 `
   这扇窗口不阻塞搜索、激活或会话，也不改写工具描述与准入。
 - **完全本地开关**：`autoMetadata=false` 时连 `dshHomePath()` 都不调用，不读缓存、
   不写缓存、不调 LLM；静态中文别名、英文检索与参数 schema 检索仍照常工作。
+
+### 向量检索（默认关闭；0.7.2 起纯本地预设 + 一键下载）
+
+0.4.0 之前 DSH 当前 checkout（`0.2.2-rc.5.unified.1`）**没有**可复用的 embedding /
+向量能力：全仓搜不到 `v1/embeddings`、`createEmbedding`、`embeddingModel`、
+`vectorSearch`、`cosineSimilarity` 之类的实现，`ctx.llm` 只做对话补全。因此本插件
+按最小、清晰、可测试的 **OpenAI 兼容 embeddings 接口**自建：端点、模型、超时全部
+来自配置。0.6.0 起**只接本机服务**，不访问云端、不需要 API Key；0.7.0 的缺失权重下载只读 Hugging Face 镜像的固定 commit 文件，不新增 npm 依赖。
+
+```
+tool_search(query)
+  ├─ 关键词路径：matchEntries（0.3.x 行为，完全不变）
+  ├─ 向量索引：retain(entries) 增量排队（只算新增/签名变化）
+  │    └─ 后台批处理 → POST {vectorBaseURL}/embeddings（本机 18888）
+  ├─ 查询向量：非空查询 → LRU 缓存 → 一次有界 embeddings 请求
+  └─ 融合：关键词命中 + 相似度候选按 RRF 合并 → 分页
+```
+
+#### 模型预设与主设置入口（0.7.2）
+
+配置入口在 **DSH 主设置 → 工具检索**（官方 `settings.section` 插槽，排序在「模型」
+与「插件」之间）。页面内置四个本地预设，点一张卡就把 baseURL/model/timeout/
+vectorPreset 暂存好并打开 `vectorSearch`（保存仍是显式动作）：
+
+| 卡片 | 模型 | 维度 | 参数 | 本机状态 | 可下载字节 | 超时/定位 |
+|---|---|---:|---:|---|---:|---|
+| MiniLM 多语言 | `paraphrase-multilingual-MiniLM-L12-v2` | 384 | 118M | **可下载**（固定 revision，点击才下载） | 484,794,173 | 30000ms · 多语言轻量 |
+| BGE-small 中文 | `bge-small-zh-v1.5` | 512 | 24M | **已有权重**（实测 95,827,648 B），**默认推荐** | 96,378,296 | 30000ms · 中文、最小 |
+| BGE-base 中文 | `bge-base-zh-v1.5` | 768 | 102M | **可下载**（固定 revision，点击才下载） | 409,689,857 | 30000ms · 中文均衡 |
+| BGE-M3 多语言 | `bge-m3` | 1024 | 568M | **已有权重**（2.27GB fp32） | 2,295,419,991 | 30000ms · 多语言长文本 |
+
+四个预设全部指向 `http://127.0.0.1:18888/v1`。**只加预设不够**：18888 的
+`oai2anthropic_proxy.py` 旧版本固定加载 bge-m3 并忽略 `request.model`（实测用
+`bge-small-zh-v1.5` / `embeddinggemma-300m` 请求仍返回 bge-m3 的 1024 维向量）。
+本地服务必须按 `model` 路由到对应模型目录；**未知模型必须报错**，不能静默回
+bge-m3。四张卡都可下载缺失权重；本机已有 512/1024 时按文件尺寸识别、不会重复下载。
+下载后仍需把目标目录注册到本地服务对应别名：
+
+| 预设 | 默认目标目录 |
+|---|---|
+| MiniLM 384 | `~/models/paraphrase-multilingual-MiniLM-L12-v2` |
+| BGE-small 512 | `~/models/bge-small-zh-v1.5` |
+| BGE-base 768 | `~/models/bge-base-zh-v1.5` |
+| BGE-M3 1024 | `~/models/bge-m3` |
+
+- **一键字段**：`vectorSearch: true`、`vectorPreset`、`vectorBaseURL`、
+  `vectorModel`、`vectorTimeoutMs`；`vectorApiKeyEnv` 隐藏保留、预设写空串。
+  `enabled` / `autoMetadata` 不动。
+- **无密钥、无凭据**：页面没有 API Key 输入框，也不再依赖
+  `@deepseek-ai/dsh-api-remotes` / `ctx.remote.credentials`。旧 patch 里的
+  `vectorApiKey` / `vectorApiKeyEnv` 仍可解析（后端凭据代码保留）但默认空、
+  不展示；本机服务不需要鉴权。
+- **切换模型靠现有签名机制**：`vectorModel` 是缓存隔离键，换模型后旧缓存整份作废、
+  后台重建；失败照旧降级为关键词检索。
+- **自定义本地端点**：`custom` 卡只把 `vectorPreset` 标成 `custom` 并展开高级区，
+  **不覆盖**手填的 baseURL/model/timeout；旧 0.4.0/0.5.0 配置原样显示、无需迁移。
+  不强制 loopback（设计未拍板），自定义远端地址仍可手填，但 0.7.0 的预设全部本地。
+- 高级区默认折叠，只放 **Base URL / 模型名 / 超时（1–120000ms）**；没有凭据字段。
+- `vectorPreset` 只是「上次点了哪张卡」的提示字段，不是第二真相：页面选中态按
+  「端点 + 模型」反推，手改高级字段后自动落回「自定义」。
+- **默认 512**：新配置的 schema 默认 `vectorPreset=local-bge-small-zh`、
+  `vectorBaseURL=http://127.0.0.1:18888/v1`、`vectorModel=bge-small-zh-v1.5`、
+  `vectorTimeoutMs=30000`；`vectorSearch` 仍默认 `false`。旧生产
+  `local-bge-m3` 配置字段不变，不会被自动改写。
+
+#### 0.7.2 一键下载与安装
+
+四个卡片都有真实状态，**只有用户显式点击才会消耗带宽**：
+
+- **未安装 / 失败 / 已取消**：主操作「下载并启用」或「重试下载」
+- **下载中**：显示百分比、已下载/总字节、实时速度，可「取消」
+- **已安装**：主操作「启用」
+- 下载失败/取消保留临时 `.part`，重启后重试会从临时文件续传；目标已存在时
+  不覆盖、不删除，合法模型直接识别，非法目录明确报错
+
+下载源固定在 [lib/model-manifest.js](/Users/leo/Development/dsh-tool-registry/lib/model-manifest.js)：
+
+| 预设 | Hugging Face 仓库 | 固定 revision | 权重文件/大小 | 总下载字节 |
+|---|---|---|---:|---:|
+| MiniLM 384 | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | `e8f8c211226b894fcb81acc59f3b34ba3efd5f42` | `model.safetensors` 470,641,600 B | 484,794,173 |
+| BGE-small 512 | `BAAI/bge-small-zh-v1.5` | `7999e1d3359715c523056ef9478215996d62a620` | `model.safetensors` 95,827,648 B | 96,378,296 |
+| BGE-base 768 | `BAAI/bge-base-zh-v1.5` | `f03589ceff5aac7111bd60cfc7d497ca17ecac65` | `pytorch_model.bin` 409,138,989 B | 409,689,857 |
+| BGE-M3 1024 | `BAAI/bge-m3` | `5617a9f61b028005a4858fdac845db406aefb181` | `pytorch_model.bin` 2,271,145,830 B | 2,295,419,991 |
+
+- **manifest 来源**：仓库固定 revision 的 metadata 提供文件列表与 LFS `sha256`；
+  小配置/tokenizer 文件在实现时从同一 revision 实际下载并计算 SHA-256。所有
+  哈希都来自真实文件，不编造；四个模型的大权重本轮**都没有实际下载**（512/1024
+  本机已有权重只做尺寸识别）。
+- **下载协议**：Node 内置 `fetch`/`fs`；每个文件 `.part`，`Range` 续传并带
+  `If-Range: ETag`；服务端返回 200 忽略 Range 时安全重下该临时文件；完成后校验
+  大小 + SHA-256；所有文件成功后才把同级临时目录原子 `rename` 到目标目录。
+- **任务串行**：同一模型单飞；全局一次只跑一个下载任务，第二个请求返回 409。
+- **路径安全**：API 只接受内置 preset id，不接受 URL/路径；manifest 内文件路径
+  统一拒绝绝对路径/`..`，目标根目录可用 `TOOL_REGISTRY_MODEL_ROOT` 覆盖（测试/部署）。
+- **API**：同源 HTTP，沿用 DSH rc.5 官方 `webServer.register` +
+  `connection.requestRejection` 鉴权；浏览器侧只带同源 Cookie，不接受客户端 token。
+  - `GET /tool-registry/models`：四卡片状态快照
+  - `POST /tool-registry/models/download` `{presetId}`
+  - `POST /tool-registry/models/cancel` `{presetId}`
+  - `POST /tool-registry/models/validate` `{presetId}`：最小真实 embedding 维度自检
+
+**启用顺序**：下载完成（或本机已有模型）→ 服务端对当前 `vectorBaseURL` 发一条
+最小 embedding，校验响应 `model` 与预设维度（384/512/768/1024）→ 通过后客户端
+才用同一张 `SettingsFormModel` 一次性保存 `vectorPreset` / `vectorBaseURL` /
+`vectorModel` / `vectorTimeoutMs` / `vectorApiKeyEnv=""` 并打开 `vectorSearch`。
+保存失败只报错，模型文件保留但不假切换；任何失败不影响当前生效模型。
+
+**自动重建索引**：0.7.0 在安装/配置热重载后主动把当前目录交给新 coordinator
+`retain()`，不必等下一次 `tool_search`；模型名变化仍按现有缓存隔离规则整份作废
+重建。`vectorSearch=false` 时协调器根本不构造，仍零向量网络请求；索引失败
+fail-open 且日志去重，不阻塞 `apply`。
+
+**边界**：本轮没有下载任何大权重，也没有把 mock HTTP 下载当成真实模型安装；
+真实联网只验证了 metadata 与必要小文件可达。实际点击下载大文件仍需操作者确认。
+
+#### 0.7.1 同源 API 与静态服务注入
+
+0.7.0 的真实部署暴露了路由缺失事故：`apply()` 用 `ctx.get("webServer")` /
+`ctx.get("connection")` 猜测服务，未声明依赖时返回 undefined，API 被静默跳过；
+单测直接调用 `registerModelApi` 并注入 fake 服务，绕过了这次失败。
+
+0.7.1 改为 rc.5 官方静态依赖：
+
+```js
+export const inject = ["agents", "tools", "systemPrompt", "webServer", "connection"];
+```
+
+apply 直接使用 `ctx.webServer.register({ kind:"exact", path, handler })` 与
+`ctx.connection.requestRejection(req)`，不再 `ctx.get`。缺服务时由 Cordis 依赖解析
+阻止 apply，不会静默丢 API。API 路径与官方 `open-in-app` 同源绝对路径一致：
+`/tool-registry/models` 等，不带 `/api` 前缀；浏览器只带同源 Cookie。
+
+本插件兼容声明仍只列 web profile；`webServer`/`connection` 由 web 宿主提供。
+不提供这两个服务的非 web 宿主不会装载 0.7.1 的下载 API（框架依赖显式等待/失败，
+而不是静默降级）。
+
+#### 0.7.2 浏览器定时器绑定修复
+
+0.7.1 生产 GUI 暴露：`ToolRegistryController` 把裸 `setTimeout`/`clearTimeout`
+赋给 `this.setTimeoutFn`/`this.clearTimeoutFn`，再以
+`this.setTimeoutFn(...)` 调用，浏览器里 `this` 变成 controller，Chrome 抛
+`Can only call Window.setTimeout on instances of Window`，轮询/取消 timer 失败。
+
+0.7.2 默认实现改为在 `window`（无 window 时 `globalThis`）上发起的绑定包装：
+
+```js
+var timerHost = typeof window !== "undefined" && window !== null ? window : globalThis;
+this.setTimeoutFn = function (fn, ms) { return timerHost.setTimeout(fn, ms); };
+this.clearTimeoutFn = function (id) { return timerHost.clearTimeout(id); };
+```
+
+`opts.setTimeout` / `opts.clearTimeout` 注入能力保留。客户端回归测试用严格
+`this === window` 的 timer 桩完整跑 startDownload→持续 poll→validate/save、
+取消清理、dispose 清理，旧实现会真实变红，不再被 Node 宽松 timer 假绿。
+
+#### 配置热重载（0.5.1 起，0.7.2 沿用）
+
+0.5.0 的坑：行为字段都是 `.volatile()`，设置页保存后 DSH Loader 只做
+「原地更新 ref」，**不会重启插件**——`apply()` 不重跑，`vectorCoordinator` 永远
+是启动时的 `undefined`，所以设置页把向量检索从关改到开，实际不生效（生产事故）。
+
+0.5.1 的修法：
+
+- 8 个行为字段（`enabled` / `autoMetadata` / `vectorSearch` / `vectorBaseURL` /
+  `vectorModel` / `vectorApiKey` / `vectorApiKeyEnv` / `vectorTimeoutMs`）**保持
+  `.volatile()`**——这是设置页可写的前置条件（DSH `dsh-settings` 对非 volatile
+  路径直接抛 `Config field "..." is not volatile`，删掉会弄坏保存）。
+- 插件在 `apply()` 里监听 `loader/volatile-update`：只要变化的路径命中行为字段，
+  就 `ctx.fiber.restart()`，把「原地更新」升级为一次真正的 **dispose + apply**：
+  旧向量/元数据 runtime 释放、旧 `agent/created` 监听与网关回收，新 apply 用当前
+  配置重建 runtime，并给已有 Agent 补装新网关。效果等价于「插件级重载」，
+  **3080 进程与 PID 不变**。
+- 只改 `vectorPreset`（纯 UI 状态）不触发重启：Loader 的 volatile 快路径照常更新
+  展示字段，运行时不动。
+- 代价：保存行为配置时插件会短暂重载（网关与后台任务重建）；这是「改完立刻生效」
+  的必要代价，已在 `tests/hot-reload.test.js` 与 `tests/vector-lifecycle.test.js`
+  用真实 Loader + 真实插件固定。
+
+**开关与默认值**：`vectorSearch` 默认 `false`。关闭时插件不解析向量缓存路径、不构造
+向量客户端、不发任何请求，检索行为与 0.3.x 逐字相同。开启但没配全端点/模型时：
+构造期只告警一次，保持关键词检索，**零请求**。
+
+**缓存与增量**：向量缓存落在
+`$DSH_HOME/storages/tool-registry/tool-vectors.json`，结构
+`{version, model, dim, tools:{name:{signature, vector, lastSeen}}}`。签名 =
+`SHA-256(模型名 + 名称 + 归一化描述 + 归一化参数 schema)`：
+
+- 描述或参数 schema 语义变化 → 签名变化 → 只重算该工具；
+- 键顺序/空白变化 → canonical 文本不变 → 不重算；
+- 换 `vectorModel` → 整个缓存作废（跨模型相似度没有意义），全部重算；
+- 超过 30 天未见的条目惰性回收；落盘串行「读-合并-原子写」，写盘失败只告警，
+  内存索引继续可用；
+- 查询向量进内存 LRU（64 条）：同一查询串重复搜索只请求一次。
+
+**融合规则（确定性，无随机）**：
+
+```
+score(tool) = (关键词名次 ? 1 / (K + 关键词名次) : 0)
+            + (向量名次   ? 相似度 / (K + 向量名次) : 0)      K = 20
+```
+
+- 向量候选先过滤余弦相似度 < 0.3（L2 归一后点积）并截断 Top-20；
+- 排序键：总分降序 → 有关键词名次优先 → 关键词名次升序 → 向量名次升序 → 名称升序；
+- 关键词零命中时，融合结果就是向量候选（语义补足）；两路都空则返回空；
+- 关键词名次靠后但向量高度相似的工具可以反超——这是向量改变排序的唯一来源；
+- 向量候选为空（未启用/未配置/无索引/降级）时**原样返回**关键词数组。
+
+**降级与可观测性**：
+
+| 情形 | 行为 |
+|---|---|
+| 开关关闭 | 完全不触碰向量链路，零请求、零日志 |
+| 开启但 `vectorBaseURL`/`vectorModel` 缺失 | 构造期告警一次，关键词检索，零请求 |
+| 索引还没建好（冷启动） | 本次按关键词返回，后台继续构建（正常状态，不告警） |
+| 查询 embedding 失败 | 本次降级为关键词结果，告警去重；结果与纯关键词逐字相同 |
+| 连续失败 ≥ 2 次 | 熔断 60s：期间**零向量请求**，只记一条告警；冷却后半开放行一次，成功即恢复 |
+| 单批索引失败 | 旧索引不受影响，失败签名按 1s→60s 退避重试，最多 3 次后停在 stopped |
+| 部分工具失败 | 只影响这些工具的向量可用性，其余工具照常参与融合 |
+| 关闭/重载（dispose） | 取消在途请求、清队列、失效旧代次，迟到结果不写缓存 |
+
+公开输出结构完全不变：`hits` 每条仍只有 `name` / `description` / `activated`，
+顶层仍是 `hits/total/offset/nextOffset`；降级信息只进插件日志（`warn`），不改变
+模型看到的返回形状。
+
+**无密钥、无凭据**：0.6.0 预设全部指向本机服务，页面没有 API Key 输入框，插件
+也不再读写 DSH 凭据库。后端仍保留旧字段解析（`vectorApiKey` /
+`vectorApiKeyEnv`）以兼容旧 patch，但默认空、不展示；请求不带 `Authorization`
+头。若自定义远端服务需要鉴权，只能继续用旧配置字段（隐藏，不在 UI 展示）。
 
 ### 中英文检索的边界
 
@@ -341,24 +578,51 @@ miss 时用同名最近变体的旧词表临时兜底（当前签名始终优先
   config:
     enabled: true
     autoMetadata: true
+    # 向量检索默认关闭；开启后才按下面的端点/模型产生请求
+    vectorSearch: false
+    # 上次点选的本地模型卡片；仅展示提示，后端以 baseURL/model 为准
+    vectorPreset: "local-bge-small-zh"
+    vectorBaseURL: "http://127.0.0.1:18888/v1"
+    vectorModel: "bge-small-zh-v1.5"
+    # vectorApiKeyEnv: ""    # 旧配置兼容字段：隐藏、默认空；本地服务不需要
+    # vectorApiKey: "..."    # 旧配置兼容字段：隐藏、不读不写
+    vectorTimeoutMs: 30000
 ```
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | `false` | 是否启用按需加载 |
 | `autoMetadata` | `true` | 是否后台生成并缓存中文检索元数据；`false` = 完全本地（不读/写缓存、不调 LLM） |
+| `vectorSearch` | `false` | 是否启用向量检索；`false` = 零向量请求、零缓存访问，行为与 0.3.x 逐字相同 |
+| `vectorPreset` | `local-bge-small-zh` | 上次点选的本地模型卡片 id（`local-minilm-multilingual` / `local-bge-small-zh` / `local-bge-base-zh` / `local-bge-m3` / `custom`）。**只是提示字段**：后端仍以解析后的 `vectorBaseURL` / `vectorModel` 为准，手改字段后设置页显示「自定义」 |
+| `vectorBaseURL` | `http://127.0.0.1:18888/v1` | 本机 OpenAI 兼容 embeddings 端点基址；实际请求 `{vectorBaseURL}/embeddings`；只接受 `http(s)://` |
+| `vectorModel` | `bge-small-zh-v1.5` | 本地 embedding 模型名；同时是向量缓存的隔离键（换模型即整份重算） |
+| `vectorApiKey` | 未设置 | 旧配置兼容字段（`role('secret')`）：隐藏、默认空、不展示；本地无鉴权时不使用 |
+| `vectorApiKeyEnv` | 空串 | 旧配置兼容字段（`role('credential-ref')`）：隐藏、默认空；后端凭据解析保留但不触发 |
+| `vectorTimeoutMs` | `30000` | 单次向量请求超时（1–120000 毫秒）；超时即降级为关键词检索。高级区可改 |
 
-配置只有这两个布尔字段（0.1.x 的 `autoTranslate` / `summaryLength` /
-`defaultLimit` 已随在线翻译链删除；目录分页由模型在 `tool_search` 参数里按需指定，
-摘要长度固定 160 字符，都不是配置）。
+`enabled` / `autoMetadata` 两个布尔字段是 0.3.x 的老契约（0.1.x 的 `autoTranslate` /
+`summaryLength` / `defaultLimit` 已删除；目录分页由模型在 `tool_search` 参数里按需
+指定，摘要长度固定 160 字符，都不是配置）。向量检索字段由独立的
+`readVectorConfig()` 解析（`lib/vector-config.js`）：`readConfig()` 的输出仍**只有**
+`enabled` 与 `autoMetadata`，老配置字段继续被忽略，历史基准逐字不变。
 
 **旧配置兼容**：若 0.1.x/0.3.1 之前的 YAML 里残留旧字段，或没有
 `autoMetadata`，插件不会崩——旧字段被忽略，`autoMetadata` 按缺省 `true` 生效。
-不需要手工清理，但建议顺手删掉旧字段。
+不需要手工清理，但建议顺手删掉旧字段。0.5.0 的本地配置 `local-bge-m3` 原样
+兼容；旧云端 preset id（`openai-small` / `openai-large` / `jina-v3`）不再匹配
+预设，页面显示「自定义本地端点」，配置字段**不会被自动改写**。
 
-两个字段都带 `.volatile()`，设置页可直接编辑，改完点保存热生效。设置页把
-`enabled` 与 `autoMetadata` 作为同一份 SettingsFormModel 的两个布尔字段，
-单次提交完整快照（单批 mutate + baseline revision 乐观锁），开关不会自动提交。
+九个 schema 字段都带 `.volatile()`（设置页可写的前提）。0.5.1 起行为字段变化会让
+插件**自我重载**（dispose+apply，3080 PID 不变），`vectorPreset` 单独变化只更新
+展示；详见「配置热重载」。设置页（主设置 → 工具检索）的可见编辑面是七个字段
+（`enabled` / `autoMetadata` / `vectorSearch` / `vectorPreset` / `vectorBaseURL` /
+`vectorModel` / `vectorTimeoutMs`），同属一张 SettingsFormModel，单次提交完整快照
+（单批 mutate + baseline revision 乐观锁），开关与选卡都不会自动提交。
+`vectorApiKeyEnv` 仍在表单里但**不渲染**，仅用于兼容旧 patch；`vectorApiKey` 不读
+不写。页面不再有 API Key/凭据引用输入，`package.json` 的 `dsh.client.inject`
+只预载 `@deepseek-ai/dsh-client-ui-settings`（主设置宿主），不再依赖
+`@deepseek-ai/dsh-api-remotes`。
 
 ## 安装
 
@@ -373,14 +637,16 @@ profile 直接 import 开发目录，源码一保存就通过 HMR 作用于线�
 
 **版本纪律**：打包后不得再改包内文件。要改就改源码、升版本号（patch 递增）、重新
 `npm pack`，再重装 tarball——不允许在同版本号下替换已打包的内容。本次发布版本为
-**0.3.5**（参数 schema 检索 + 中英双语生成同义词，与 rc.5 定制 core 适配、官方
-core 启动能力守卫合流；旧 `0.2.1`、`0.3.0`、`0.3.1`、`0.3.2`、`0.3.3`、`0.3.4`
-tarball 不得覆盖。`0.3.4` 曾于 2026-11-18 以双语检索形态单独实装到 web profile，
-与 main 上的同名 tarball 内容不同；`0.3.5` 起两条线合一）。
+**0.7.2**（修复生产 GUI 浏览器 timer 非法调用：默认 setTimeout/clearTimeout 改为 window/globalThis 绑定包装，保留 opts 注入；新增严格 this===window 的 startDownload→poll→validate/save/取消/dispose 回归。0.7.1 静态 inject 与 0.7.0 下载能力不变）。
+
+**0.7.1**（修复 0.7.0 真实部署事故：把 webServer/connection 改成 rc.5 官方静态 inject，apply 直接用注入服务注册同源 API；不再 ctx.get 静默跳过。新增真实 Cordis Context 装载测试，证明四路由注册且匿名 401/认证 200。0.7.0 的一键下载/四模型 manifest/主动索引保持不变）。
+旧 `0.2.1`、`0.3.0`、`0.3.1`、`0.3.2`、`0.3.3`、`0.3.4`、`0.3.5`、`0.4.0`、
+`0.5.0`、`0.5.1`、`0.6.0` tarball 不得覆盖。`0.3.4` 曾于 2026-11-18 以双语检索形态单独实装
+到 web profile，与 main 上的同名 tarball 内容不同；`0.3.5` 起两条线合一。
 
 **运行根前提**：本插件要求同 release train 的完整 DSH 运行根，0.3.5 起支持两条：
 
-| 运行根 | CLI / 官方 bundle / 全部 peer | 定制 core `@deepseek-ai/dsh-tools` | 装 0.3.5 是否需要 `allow-version` |
+| 运行根 | CLI / 官方 bundle / 全部 peer | 定制 core `@deepseek-ai/dsh-tools` | 装 0.7.2 是否需要 `allow-version` |
 |---|---|---|---|
 | rc.3 线 | `0.2.2-rc.3` | `0.2.2-rc.3.unified.1` / `.unified.2`（schema 检索验证基线为 `.unified.2`） | **需要**（CLI 版本号低于兼容下限） |
 | rc.5 线 | `0.2.2-rc.5` | `0.2.2-rc.5.unified.1` | **不需要** |
@@ -389,10 +655,10 @@ tarball 不得覆盖。`0.3.4` 曾于 2026-11-18 以双语检索形态单独实�
 运行根（反之亦然）。插件 `dsh.compatibility.dsh` 区间保持
 `>=0.2.2-rc.3.unified.1 <0.3.0`（本轮不扩大，`.unified.1` 宿主仍可安装）：
 
-- **rc.5 运行根**：CLI `0.2.2-rc.5` 本身落在区间内，安装 `dsh-tool-registry@0.3.5`
+- **rc.5 运行根**：CLI `0.2.2-rc.5` 本身落在区间内，安装 `dsh-tool-registry@0.7.2`
   **免豁免**直装；
 - **rc.3 运行根**：CLI 版本号仍是 `0.2.2-rc.3`，低于下限，安装固定 tarball 前
-  **必须**对 `dsh-tool-registry@0.3.5` + CLI `0.2.2-rc.3` 使用官方 exact
+  **必须**对 `dsh-tool-registry@0.7.2` + CLI `0.2.2-rc.3` 使用官方 exact
   `allow-version` 豁免。
 
 不得放宽 peer、伪造 `engines.dsh` 或全局关闭兼容门。
@@ -401,11 +667,11 @@ tarball 不得覆盖。`0.3.4` 曾于 2026-11-18 以双语检索形态单独实�
 
 ```bash
 # 1. 打包（在仓库根目录）。文件名里的版本取自 package.json 的 version 字段
-npm pack                      # 产出 dsh-tool-registry-0.3.5.tgz
+npm pack                      # 产出 dsh-tool-registry-0.7.2.tgz
 
 # 2. 装进 profile（tarball 路径用绝对路径）；运行根为 CLI 0.2.2-rc.5 +
 #    定制 core 0.2.2-rc.5.unified.1，版本区间已满足，不需要 allow-version
-dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.3.5.tgz
+dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.7.2.tgz
 
 #   `dsh plugin add` 会把包名追加进 package.json 的 dsh.profile.bundles；
 #   若没自动追加，手工在 bundles 里加一行 "dsh-tool-registry"。
@@ -421,14 +687,14 @@ dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.3.5.tgz
 
 ```bash
 # 1. 打包（同上）
-npm pack                      # 产出 dsh-tool-registry-0.3.5.tgz
+npm pack                      # 产出 dsh-tool-registry-0.7.2.tgz
 
 # 2. 在隔离 profile 先登记 exact exemption；生产由主代理审查后同样执行
-dsh plugin --profile <profile> allow-version dsh-tool-registry@0.3.5 \
+dsh plugin --profile <profile> allow-version dsh-tool-registry@0.7.2 \
   --dsh-version 0.2.2-rc.3 --accept-risk
 
 # 3. 装进 profile（tarball 路径用绝对路径）
-dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.3.5.tgz
+dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.7.2.tgz
 
 # 4. 在 cordis.patch.yml 里启用（顶层 id 必须带 name）
 - id: tool-registry
@@ -444,7 +710,7 @@ P=~/.dsh/profiles/<profile>
 
 # 1) 依赖必须是 file: 指向 tarball，不能是 link:
 node -p "require('$P/package.json').dependencies['dsh-tool-registry']"
-# 期望：file:/abs/path/dsh-tool-registry-0.3.5.tgz
+# 期望：file:/abs/path/dsh-tool-registry-0.7.2.tgz
 # 反面：link:/Users/<you>/Development/dsh-tool-registry
 
 # 2) 实际安装路径必须在 profile 的 node_modules 里
@@ -454,7 +720,7 @@ readlink -f "$P/node_modules/dsh-tool-registry"
 
 # 3) 装进去的版本应与 tarball 文件名一致
 node -p "require('$P/node_modules/dsh-tool-registry/package.json').version"
-# 期望：0.3.5
+# 期望：0.7.2
 ```
 
 装好 tarball 后**不要再 `pnpm add link:...`**：那会把依赖改回 `link:`，等于撤销本次部署。
@@ -484,7 +750,7 @@ dsh plugin --profile <lab-profile> add link:/abs/path/dsh-tool-registry
 - **DSH 版本**：支持两条完整运行根——CLI/官方 bundle/全部 peer 为 `0.2.2-rc.3` +
   定制 core `0.2.2-rc.3.unified.1` / `.unified.2`（schema 检索验证基线为
   `.unified.2`），或 `0.2.2-rc.5` + `0.2.2-rc.5.unified.1`。插件兼容声明仍为
-  `>=0.2.2-rc.3.unified.1 <0.3.0`（未扩大）：rc.5 运行根直接满足、装 `0.3.5`
+  `>=0.2.2-rc.3.unified.1 <0.3.0`（未扩大）：rc.5 运行根直接满足、装 `0.7.2`
   免豁免；rc.3 运行根需官方 exact `allow-version`。依赖 `tools.catalog(scope)`
   （unified.2 起投影模型可见字段）、`tools.restrict({ includeOwn: true })`、
   `agent.ctx`、`NativeToolExecutor` 导出。
@@ -498,6 +764,25 @@ dsh plugin --profile <lab-profile> add link:/abs/path/dsh-tool-registry
 - **PTC 可共存**：executor 自动检测保证插件不覆盖任何已有 executor（含 PTC）。
   root 是 PTC 时插件不接管，`run_code` 照常出现；root 没有任何 executor 时插件才
   补 native delegate。
+- **向量检索不依赖定制 core 扩展**：它只用全局 `fetch`、`node:crypto` 与
+  `$DSH_HOME` 下的一个 JSON 缓存；0.7.2 不再需要凭据服务（旧字段解析保留）。
+  因此向量检索在官方 core 上同样可用，只是插件的目录/准入主体仍要求 unified
+  定制 core。
+- **配置热重载依赖 Loader 事件**：0.5.1 监听 `loader/volatile-update` 触发
+  `ctx.fiber.restart()`；要求 DSH Loader 在 0.2.2-rc.3/rc.5 两条运行根上提供该
+  事件（两条线的 `cordis-plugin-loader` 同源，已用真实 Loader 测试覆盖）。
+- **主设置页宿主**：0.5.0 的入口注册 `settings.section`，要求 web 端装载官方
+  `@deepseek-ai/dsh-client-ui-settings-general`（rc.5 的 web bundle 自带）；缺它时
+  页面不出现，插件本身仍照常工作，只是没有 UI 入口。插件管理页不再承载配置。
+- **模型预设是静态表**：四条预设的模型名/维度/参数来自官方模型卡，本机实测只
+  覆盖 bge-m3（1024）与 bge-small-zh-v1.5（512）。预设只负责填字段，不改变后端
+  检索路径、缓存隔离或降级规则。
+- **18888 必须按 model 路由**：旧版 `oai2anthropic_proxy.py` 固定 bge-m3 并忽略
+  `request.model`；只加预设不会真正切换模型。未知模型必须由本地服务报错，不得
+  静默回 bge-m3。
+- **四模型都可下载，但当前本机只有 512/1024 权重**：MiniLM 384、BGE-base 768
+  需要用户显式点击下载；下载完成并通过维度自检前不会启用，也不会影响当前模型。
+  当前真正可工作的是 512（bge-small）与 1024（bge-m3）两档。
 - **root 视图不受影响**：插件只在 agent scope 上装网关，root 的工具可见性不变。其它插件读 `ctx.tools.view(undefined)` 拿到的是全量。
 - **子代理**：每个 agent 各自装一份网关，子代理同样按需加载。
 - **激活是会话级 + 历史恢复**：激活状态存在内存里，随 agent scope 销毁而清空；
@@ -558,6 +843,33 @@ dsh plugin --profile <lab-profile> add link:/abs/path/dsh-tool-registry
 - **安装失败 = 完整回退**：网关安装失败（如目录工具名被占用）时该 Agent 回到
   原生全可见，等价于本插件未装；不会出现「目录工具在、但工具已被掩蔽却无法
   激活」的半残死局。`tests/scope-conflict.test.js` 固定此契约。
+- **向量检索的边界**：
+  - 相似度阈值固定 `0.3`、Top-K 固定 `20`、RRF 常数固定 `20`，都不开放配置：
+    不同 embedding 模型的分数尺度差异很大，先按「一个确定性默认」发布，避免
+    用户在不了解尺度时把阈值调成永久降级。阈值偏低只会多召回噪声（融合排序仍
+    由 RRF 决定），偏高只会少召回——两者都不会删掉关键词命中。
+  - 冷启动窗口：新工具/描述变化后的**第一次**搜索仍只按关键词返回，后台补完
+    向量后的后续查询才参与融合；`dispose()` 后未落盘的向量的确不会保留。
+  - 查询 embedding 是同步等待（有界）：`vectorTimeoutMs` 内没返回就降级；因此
+    向量检索会**增加**非空查询的最坏延迟（上限 = 超时时间），空查询不受影响。
+  - 向量索引只用于排序/补召回，不决定工具存在、可见性、执行权或输出描述；缓存
+    里的幽灵名称即使有向量也不会进入结果（融合只按实时目录条目取对象）。
+  - 换模型或直改 `tool-vectors.json` 不保证兼容：版本/模型不符时整份缓存作废并
+    重新 embedding，不会混合使用。
+- **主设置页未在真实 GUI 点击验收**：0.7.2 用假 jsx 树覆盖注册/渲染/交互逻辑，
+  真实浏览器里的视觉密度与 `SettingsFormModel` 落盘仍待 GUI 手测。
+- **保存行为配置会短暂重载插件**：插件级 restart 期间（毫秒级）网关与后台任务会
+  重建，已激活工具的会话可能看到一次极短的准入重算；这是热重载的已知代价，未在
+  真实长会话上压测。
+- **元数据后台任务的重载未单独压测**：`autoMetadata=true` 时重启会重建
+  `MetadataCoordinator`（旧任务 dispose、新任务由新签名驱动）；测试只覆盖了
+  `autoMetadata=false` 的向量 runtime 重载路径。
+- **本机服务是唯一后端**：四个预设都指向 `http://127.0.0.1:18888/v1`；服务缺席
+  或没有按 model 路由时，请求会失败并降级为关键词检索。`GET /v1/models` 不保证
+  列 embedding 模型；模型名同时是缓存签名键。
+- **四模型真实可用性**：本机只有 bge-small（512）与 bge-m3（1024）权重；
+  MiniLM 384 / BGE-base 768 的 manifest 已生成但未实际下载，测试不声称它们真实可用，
+  也不发起真实 embedding 大请求。
 
 ## 测试
 
@@ -574,7 +886,11 @@ dsh plugin --profile <lab-profile> add link:/abs/path/dsh-tool-registry
 | `@deepseek-ai/cordis` | 宿主运行时 |
 | `@deepseek-ai/schemastery` | 配置 schema |
 | `@deepseek-ai/dsh-llm` | 后台双语元数据生成（`lib/metadata-generator.js`） |
-| `@deepseek-ai/dsh-home-paths` | 解析 `$DSH_HOME/storages/tool-registry/search-metadata.json` |
+| `@deepseek-ai/dsh-home-paths` | 解析 `$DSH_HOME/storages/tool-registry/` 下的双语元数据缓存与向量索引缓存 |
+
+向量检索（`lib/embeddings.js` / `lib/vector-index.js` / `lib/vector-search.js` /
+`lib/vector-config.js`）**没有新增任何依赖**：HTTP 用全局 `fetch`，向量与签名用
+`node:crypto` / `node:fs` / `node:path`，凭据通过可选的 `ctx.get("credentials")` 读取。
 
 测试还会用到三个**经 `dsh-tools` 及其下游传递而来**的包（不声明为本包 peer，
 npm 自动安装并提升到顶层），以及 UI 原语/React 的宿主提供版本：
@@ -609,15 +925,18 @@ npm test
 node --unhandled-rejections=strict --test tests/*.test.js   # 严格未处理拒绝模式
 ```
 
-实测（0.3.5 定稿，23 个文件）：`npm test` 与
-`node --unhandled-rejections=strict --test tests/*.test.js` 均为 **574/574 通过**。
+实测（0.7.2 定稿，34 个文件）：在**隔离测试副本**（core 与 DSH_HOME 都指向副本/
+临时目录，`tests/own-admission.test.js` 的 realpath 契约要求）里，`npm test` 与
+`node --unhandled-rejections=strict --test tests/*.test.js` 均为 **699/699 通过**；
+在交付仓直接 `npm test` 为 **698/699**，唯一失败是那条要求「cwd 是副本」的
+realpath 守卫（环境断言，不是功能失败），本仓恒不满足该断言、无需修代码。
 实际总数以命令输出为准；下表按测试文件概括覆盖（项数随新增回归会变化，不作为
 固定版本承诺）：
 
 | 文件 | 项数 | 覆盖 |
 |---|---|---|
 | `tests/catalog.test.js` | 25 | 配置解包（`enabled` / `autoMetadata`、volatile/普通/缺省/显式 false）、分页参数规范化、本地匹配（含生成中文元数据/英文 getter 零读取/确定性排序）、单行摘要 |
-| `tests/client.test.js` | 14 | 设置页双布尔字段：旧数值/翻译字段全删、两个 spec 同一张 SettingsFormModel、一次保存提交完整快照、摘要区分自动词表/仅本地检索 |
+| `tests/client.test.js` | 27 | 主设置「工具检索」页（0.7.2）：四张本地卡片 + 自定义本地端点、真实下载状态渲染（百分比/字节/速度/取消/失败重试）、下载中按钮与自动启用、下载后自动保存到 SettingsFormModel、维度自检失败不保存、默认 512、无 API Key/凭据输入、高级区只留 baseURL/model/timeout、`settings.section` 注册与 `dsh.client.inject` 精确声明 |
 | `tests/schema-search.test.js` | 25 | **schema 抽取器**：键序规范文本、节点/深度/字符/锚点扫描上限、环/坏 getter/原型键降级、合并锚点与值锚点分类、**`title` 与属性名同名不进入值锚点**、**大量 examples 不挤掉 enum/const 能力值**、**超大 examples 按预算短路**、`catalogTools()` 四字段传输与名称集不变 |
 | `tests/search-schema.test.js` | 17 | **schema 召回与误召回控制（真实 matcher）**：`office_convert` 仅 enum 声明 pdf/csv 时可被中英文查询召回、泛词 `path`/`format`/`content` 不独立召回、**同名 `title` 不重开泛词通道**、**enum 与兄弟属性名同名仍召回**、**大量 examples 不挤掉 pdf/csv**、布尔属性名漏召回边界、稀有锚点排序低于名称/别名、坏 schema 不抛错 |
 | `tests/chinese-lexicon.test.js` | 14 | 本地 `segmentit` 混合分词与内容 token 过滤：停用词、单字符、纯标点、空输入，分词结果确定性 |
@@ -638,6 +957,17 @@ node --unhandled-rejections=strict --test tests/*.test.js   # 严格未处理拒
 | `tests/integration.test.js` | 32 | 分页（limit 1–50/offset/nextOffset）、无协调器直装网关的完全本地检索（llm 抛错桩零调用、无缓存落盘）、**schema 独有能力（pdf/csv + 混合中文）走真实 `tool_search`**、**hits 形状/描述/激活执行不变**、泛词不刷目录、越界与无匹配提示区分、中文 query → tool_search → tool_activate → mock 执行、动态工具不被静态词表污染 |
 | `tests/scope-conflict.test.js` | 17 | Agent 层工具与网关的作用域冲突：双向安装顺序、同名覆盖、反复 sync 幂等、准入刷新失败不 fail-open、安装失败完整回退、`sync(ctx)` 仅一份的防复发断言、manifest 死代码断言 |
 | `tests/own-admission.test.js` | 11 | 统一准入：own Team/MCP 检索激活执行、reserved/run_code、动态增删、同名覆盖、resume、双向安装（2 项）、dispose/HMR、旧 allow 含 reserved、PTC/executor 不接管、定制 core 版本（rc.3/rc.5 unified）与 realpath |
+| `tests/vector-config.test.js` | 15 | 向量配置解析（0.6.0 纯本地）：缺省即 512 本地预设/30s/空凭据、baseURL/model/timeout 归一、旧 local-bge-m3 原样兼容、旧云端配置回落 custom、volatile 解包、非法回落、`readConfig()` 键集不变、`Config` 默认值与旧 secret 字段隐藏保留 |
+| `tests/vector-presets.test.js` | 10 | **纯本地预设契约（0.6.0）**：四个本地模型 384/512/768/1024、全部 18888、无 kind/云端、默认 512、只有实测 bge-small 写体积、字段结构一致、反推/兼容 local-bge-m3、空配置默认 512 |
+| `tests/model-downloader.test.js` | 10 | 0.7.0 下载器：固定 manifest/哈希来源、本地 mock HTTP 下载、Range 续传、坏包 SHA-256、取消重试、并发单飞、原子发布、目标不覆盖、路径/任意 preset 拒绝、快照可序列化 |
+| `tests/model-api.test.js` | 4 | 0.7.0 模型 API：固定路径、同源鉴权 401、仅内置 preset id、URL/路径/额外字段拒绝、404/405/415/400、状态与维度自检响应 |
+| `tests/model-api-apply.test.js` | 3 | **0.7.1 事故回归**：真实 Cordis Context 静态注入 webServer/connection，apply 注册四条同源路由；匿名 401、认证 200、未知 preset 400；缺 webServer 显式失败 |
+| `tests/vector-embeddings.test.js` | 16 | OpenAI 兼容 embeddings 客户端：请求形状/鉴权头、密钥来源优先级、按 index 对齐、L2 归一、条数/下标/维度/零向量校验、超时与取消、错误消息不含密钥 |
+| `tests/vector-index.test.js` | 16 | 向量索引缓存：内容签名、文档文本拼接与截断、put/get 拷贝、维度守卫、save/load 往返、换模型整份作废、坏数据逐条丢弃、30 天回收、并发合并写、写盘失败不 reject |
+| `tests/vector-search.test.js` | 21 | 协调器 + RRF 融合：增量索引（只算新增/变化/批上限）、查询缓存、未配置/空查询/无索引边界、失败降级、连续失败熔断与冷却恢复、部分工具失败退避、dispose 迟到结果不写缓存、融合确定性与不丢关键词命中 |
+| `tests/vector-integration.test.js` | 9 | 真实 `tool_search` 端到端：关闭零请求、未配置零请求、首次搜索后台建索引不阻塞、向量补足关键词零命中、确定性重排、空查询零请求、失败降级与关键词基线逐字相同、目录新增只算新工具 |
+| `tests/vector-lifecycle.test.js` | 4 | root 生命周期（ESM mock）：关闭时 store/client/协调器/home 路径零访问；开启但缺配置不构造任何组件且告警；开启后只构造一次并共享给多个 Agent、卸载 dispose；**真实 Loader + 真实插件：行为字段变化触发 dispose+apply、旧 runtime 释放、新旧 Agent 都用新 coordinator、preset-only 不重建、关闭向量释放 runtime** |
+| `tests/hot-reload.test.js` | 4 | **真实 Loader 机制（0.5.1 起热重载，0.7.0 沿用）**：真实 `cordis-plugin-loader` 挂全 volatile 夹具证明 0.5.0 的 volatile-only 变化不 dispose/不重跑 apply；行为字段清单与 `touchesBehaviorFields` 边界；断言 8 个行为字段必须保持 volatile（否则设置页保存被 dsh-settings 拒绝） |
 | `tests/core-guard.test.js` | 5 | **启动能力守卫（0.3.5 新增）**：官方 core（无 `catalog` / 不认 `includeOwn`）启用即抛错且信息指明 unified 定制 core ≥`0.2.2-rc.3.unified.1`、`catalog` 或 `restrict` 缺一都拒绝、`tools` 缺失时信息仍可读、停用时保持惰性不探测、定制 core 上放行 |
 
 集成测试直接加载真实的 `@deepseek-ai/dsh-tools` / `dsh-system-prompt` / `dsh-scope`，

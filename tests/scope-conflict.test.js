@@ -83,9 +83,20 @@ function isTask4InfoWarning(line) {
  * @param {string[]} [options.presetTools] - preset 层工具名（挂在 agent 的父 scope）。
  * @returns {Promise<object>} 运行时句柄。
  */
+/** 0.7.1 static inject 的 web 服务桩；不实际发 HTTP。 */
+function provideWebServices(ctx) {
+  if (typeof ctx.get !== "function" || ctx.get("webServer") === undefined) {
+    ctx.provide("webServer", { register: () => () => {} });
+  }
+  if (typeof ctx.get !== "function" || ctx.get("connection") === undefined) {
+    ctx.provide("connection", { requestRejection: () => undefined });
+  }
+}
+
 async function runtime(options = {}) {
   process.env.DSH_HOME = TMP_HOME;
   const ctx = new Context();
+  provideWebServices(ctx);
   await ctx.plugin(SystemPrompt);
   await ctx.plugin(ToolsService);
   await ctx.plugin(SessionProjectionRegistry);
@@ -591,6 +602,7 @@ test("安装失败后可重试成功，且不含残留代理", async () => {
  */
 async function shadowHarness() {
   const ctx = new Context();
+  provideWebServices(ctx);
   await ctx.plugin(SystemPrompt);
   await ctx.plugin(ToolsService);
 
