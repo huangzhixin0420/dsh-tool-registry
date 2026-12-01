@@ -134,6 +134,7 @@ import { registerOnnxModelApi } from "./lib/onnx/model-api.js";
 import { ONNX_MODEL_SPECS, resolveOnnxModelRoot } from "./lib/onnx/model-manifest.js";
 import { createMirrorSource } from "./lib/onnx/mirror-source.js";
 import { PINNED_TRANSFORMERS_VERSION, RuntimeInstaller } from "./lib/onnx/runtime-installer.js";
+import { createLocalValidator } from "./lib/onnx/local-validate.js";
 import {
   DEFAULT_VECTOR_BASE_URL,
   DEFAULT_VECTOR_MODEL,
@@ -893,21 +894,31 @@ export function apply(ctx, config) {
   // **只在 `vectorBackend=local-onnx` 时才装配**：否则会白白解析 home 路径与
   // 模型根目录，破坏「未启用本地向量路线时零路径访问」的契约。
   if (useLocalOnnx) {
-    const onnxManager = new ModelDownloadManager({
-      logger: ctx.logger,
-      specs: ONNX_MODEL_SPECS,
-      root: resolveOnnxModelRoot(),
-      // 设置页的「下载并启用」与运行时的按需下载必须用同一个源，否则会出现
-      // 「页面显示已装好、检索却说没装」的错觉。
-      ...(vectorSettings.modelMirror === undefined || vectorSettings.modelMirror.length === 0
-        ? {}
-        : { mirror: createMirrorSource({ base: vectorSettings.modelMirror }) }),
-    });
     const onnxInstaller = new RuntimeInstaller(
       dshHomePath("storages", "tool-registry"),
       PINNED_TRANSFORMERS_VERSION,
       { logger: ctx.logger },
     );
+    const onnxModelRoot = resolveOnnxModelRoot();
+    const onnxManager = new ModelDownloadManager({
+      logger: ctx.logger,
+      specs: ONNX_MODEL_SPECS,
+      root: onnxModelRoot,
+      // 设置页的「下载并启用」与运行时的按需下载必须用同一个源，否则会出现
+      // 「页面显示已装好、检索却说没装」的错觉。
+      ...(vectorSettings.modelMirror === undefined || vectorSettings.modelMirror.length === 0
+        ? {}
+        : { mirror: createMirrorSource({ base: vectorSettings.modelMirror }) }),
+      // **本地维度自检**：默认实现会请求 `{vectorBaseURL}/embeddings`，而 ONNX
+      // 路线没有外部端点——走默认必然失败（「当前没有配置 vectorBaseURL」），
+      // 并把已经装好的模型误判成 `failed`。必须注入本地直载自检。
+      // 与 lib/onnx/runtime.js 的下载器共用同一份实现，避免两处漂移。
+      validate: createLocalValidator({
+        runtimeDir: onnxInstaller.runtimeDir,
+        modelRoot: onnxModelRoot,
+        logger: ctx.logger,
+      }),
+    });
     ctx.effect(
       () => registerOnnxModelApi({
         webServer,
