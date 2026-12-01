@@ -206,6 +206,78 @@ test("真实本地 HTTP 下载：进度/原子发布/安装 manifest/维度自�
   await fsp.rm(root, { recursive: true, force: true });
 });
 
+test("大文件下载中途断流：自动重试并从 .part 续传，不整包重来", async () => {
+  // 生产实测：bge-m3（1.27 GB）下载到 61% 时连接被切断
+  //（代理 fake-ip 链路中断，undici 报 `terminated` / cause EADDRNOTAVAIL），
+  // 整个下载直接判 failed。.part 里已有 811 MB，不该丢。
+  const root = await tempRoot();
+  const fixture = specFor(1);
+  const payload = Buffer.alloc(300000, 0x41);
+  fixture.buffers = { "a.bin": payload };
+  fixture.spec.files = [{ path: "a.bin", size: payload.length, sha256: sha(payload) }];
+
+  let calls = 0;
+  let servedFrom = 0;
+  const manager = managerFor(root, fixture.spec, {
+    fetch: async (url, init) => {
+      calls += 1;
+      const range = init?.headers?.Range ?? "";
+      const m = /bytes=(\d+)-/u.exec(String(range));
+      const from = m ? Number(m[1]) : 0;
+      servedFrom = from;
+      // 第一次请求：先给 100 KB，再抛错（模拟连接在传输途中被切断）。
+      const cut = calls === 1 ? 100000 : payload.length;
+      const chunk = payload.subarray(from, Math.min(from + cut, payload.length));
+      const isFirst = calls === 1;
+      return {
+        ok: true,
+        status: from > 0 ? 206 : 200,
+        headers: {
+          get: (name) => {
+            const key = String(name).toLowerCase();
+            if (key === "content-length") return String(chunk.length);
+            if (key === "content-range") return `bytes ${from}-${from + chunk.length - 1}/${payload.length}`;
+            return null;
+          },
+        },
+        body: {
+          getReader() {
+            let step = 0;
+            return {
+              async read() {
+                step += 1;
+                if (step === 1) return { done: false, value: chunk };
+                if (isFirst) {
+                  // 第一次请求：交出 100 KB 后连接被切断。
+                  const err = new TypeError("terminated");
+                  err.cause = { code: "EADDRNOTAVAIL", message: "read EADDRNOTAVAIL" };
+                  throw err;
+                }
+                return { done: true, value: undefined };
+              },
+            };
+          },
+        },
+        async arrayBuffer() { return chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength); },
+      };
+    },
+  });
+
+  await manager.start(fixture.spec.presetId);
+  let st;
+  for (let i = 0; i < 200; i += 1) {
+    st = await manager.status(fixture.spec.presetId);
+    if (st.state === "installed" || st.state === "failed") break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(st.state, "installed", `应自动续传成功，实际 ${st.state} / ${st.error}`);
+  assert.ok(calls >= 2, `应发生重试，实际请求 ${calls} 次`);
+  assert.equal(servedFrom, 100000, "第二次请求应从断点续传（Range）");
+  assert.equal(fs.readFileSync(path.join(root, fixture.spec.target, "a.bin")).length, payload.length);
+  manager.dispose();
+  await fsp.rm(root, { recursive: true, force: true });
+});
+
 test("镜像源没有该模型资产（HTTP 404）时自动回退到 Hugging Face 官方源", async () => {
   // 生产实测：bge-m3 的资产在 Release tag `v0.8.0-bge-m3`，而镜像源只指向
   // `v0.8.0` → 拼出的直链 404 → 整个下载失败。镜像与官方源应当互为兜底，
