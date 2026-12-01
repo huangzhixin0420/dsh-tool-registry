@@ -250,11 +250,15 @@
     return "状态未知";
   }
 
-  /** 卡片主操作；下载中显示取消，已安装显示启用。 */
+  /**
+   * 卡片主操作按钮文案。
+   * 「启用」这个词太含糊——看不出是「启用这个模型」还是「启用工具按需加载」。
+   * 已安装时改成「切换到此模型」，未安装时保持「下载并启用」（下载完自动切换）。
+   */
   function modelActionLabel(status) {
     if (!status || typeof status !== "object") return "下载并启用";
-    if (status.state === "downloading") return "取消";
-    if (status.state === "installed" || status.installed === true) return "启用";
+    if (status.state === "downloading") return "取消下载";
+    if (status.state === "installed" || status.installed === true) return "切换到此模型";
     if (status.state === "failed" || status.state === "cancelled") return "重试下载";
     return "下载并启用";
   }
@@ -576,17 +580,19 @@
         ".tr-switch:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}",
 
         ".tr-presets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:2px}",
-        ".tr-preset{display:flex;flex-direction:column;gap:2px;align-items:flex-start;padding:8px 10px;border:.5px solid var(--dsw-alias-settings-card-stroke);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-settings-card-fill);color:var(--dsw-alias-label-primary);font:inherit;text-align:left;cursor:pointer;transition:border-color .15s ease,background .15s ease}",
+        ".tr-preset{display:flex;flex-direction:column;gap:2px;align-items:flex-start;padding:8px 10px;border:.5px solid var(--dsw-alias-settings-card-stroke);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-settings-card-fill);color:var(--dsw-alias-label-primary);font:inherit;text-align:left;transition:border-color .15s ease,background .15s ease}",
         ".tr-preset[data-selected=true]{border-color:var(--dsw-alias-state-business-primary);background:var(--dsw-alias-bg-module-platform)}",
         ".tr-preset:disabled{cursor:not-allowed;opacity:.6}",
-        ".tr-preset:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}",
+        ".tr-preset:focus-within{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}",
         ".tr-presetName{font-size:13px;font-weight:500;line-height:18px}",
         ".tr-presetDesc{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}",
         ".tr-presetTag{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}",
-        ".tr-presetMain{display:flex;flex-direction:column;gap:2px;align-items:flex-start;width:100%;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}",
+        ".tr-presetMain{display:flex;flex-direction:column;gap:2px;align-items:flex-start;width:100%;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer;border-radius:2px}",
+        ".tr-backend,.tr-preset:is(button){cursor:pointer}",
         ".tr-presetMain:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px;border-radius:2px}",
         ".tr-presetStatus{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}",
         ".tr-presetStatus[data-error=true]{color:var(--dsw-alias-state-error-primary)}",
+        ".tr-presetStatus[data-tr-model-inuse=true]{color:var(--dsw-alias-state-business-primary);font-weight:500}",
         ".tr-presetAction{display:inline-flex;align-items:center;justify-content:center;height:24px;margin-top:4px;padding:0 8px;border:.5px solid var(--dsw-alias-settings-card-stroke);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font-family:inherit;font-size:11px;line-height:16px;cursor:pointer}",
         ".tr-presetAction:hover:not(:disabled){border-color:var(--dsw-alias-state-business-primary);color:var(--dsw-alias-label-primary)}",
         ".tr-presetAction[data-primary=true]{border-color:var(--dsw-alias-state-business-primary);color:var(--dsw-alias-state-business-primary)}",
@@ -1281,6 +1287,14 @@
           });
         });
 
+        // 后端切换只暂存（设置页统一是「暂存 + 显式保存」），但用户很容易
+        // 以为切了就生效。明确写出来，免得后面「点启用没反应」查不到这层。
+        var backendPendingHint = jsx("p", {
+          className: "tr-note",
+          "data-tr-backend-hint": "true",
+          children: "切换后端后需点「保存」才会生效：ONNX 模型接口在保存后才会装配。"
+        }, "backendHint");
+
         // 按当前后端只渲染对应那套卡；同一 id 的另一套权重形态不出现。
         var presetCards = presetsForBackend(backend).map(function (preset) {
           var selected = state.selectedPreset === preset.id;
@@ -1299,13 +1313,19 @@
             children: [
               jsxs("button", {
                 type: "button",
-                role: "radio",
-                "aria-checked": selected ? "true" : "false",
                 className: "tr-presetMain",
                 disabled: formDisabled,
                 "data-selected": selected ? "true" : "false",
                 "data-tr-preset": preset.id,
-                onClick: function () { props.applyPreset(preset.id); },
+                // 卡片主体与右侧按钮**做同一件事**（切换到该模型并保存）。
+                // 之前主体只暂存（applyPreset）、右侧才落盘，两个可聚焦元素
+                // 行为不同，用户点主体看不到变化 → 「点了没反应」的误解。
+                // 已安装 → 切换并保存；未安装 → 下载，完成后自动切换保存。
+                onClick: function () {
+                  if (downloading) return props.cancelDownload(preset.id);
+                  if (installed) return props.enablePreset(preset.id);
+                  return props.startDownload(preset.id);
+                },
                 children: [
                   jsx("span", { className: "tr-presetName", children: preset.label }, "name"),
                   jsx("span", { className: "tr-presetDesc", children: preset.description }, "desc")
@@ -1315,7 +1335,10 @@
                 className: "tr-presetStatus",
                 "data-tr-model-status": preset.id,
                 "data-error": failed ? "true" : "false",
-                children: modelStateText(modelStatus)
+                "data-tr-model-inuse": selected ? "true" : "false",
+                children: selected
+                  ? modelStateText(modelStatus) + " · 当前使用中"
+                  : modelStateText(modelStatus)
               }, "status"),
               downloading ? jsx("div", {
                 className: "tr-progress",
@@ -1592,13 +1615,16 @@
                   "aria-label": "向量后端",
                   children: backendOptions
                 }, "backends"),
+                backendPendingHint,
 
                 onnxStatus,
 
                 // 模型卡片：按当前后端渲染一套（HTTP 4 内置 + 自定义；ONNX 4 内置）。
+                // 这里**不能**用 radiogroup：卡片主体已不是 radio（它是「切换到
+                // 此模型并保存」的动作按钮），radiogroup 要求子元素都是 radio。
                 jsx("div", {
                   className: "tr-presets",
-                  role: "radiogroup",
+                  role: "group",
                   "aria-label": "向量模型",
                   children: cards
                 }, "presets"),

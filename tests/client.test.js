@@ -305,6 +305,83 @@ test("「启用」在前端找不到预设时给出**可见错误**，不再静�
   controller.dispose();
 });
 
+test("模型卡片主体与右侧按钮做同一件事：点主体即切换到该模型（消除两义性）", async () => {
+  // 用户实测反馈：「点启用对应的模型框会拿到焦点，点对应模型框区域也能拿到
+  // 焦点，但实际只有点启用会切换模型」——两个可聚焦元素行为不同 → 误解。
+  const harness = loadControllerHarness({
+    vectorSearch: true,
+    vectorBackend: "local-onnx",
+    vectorPreset: "local-bge-base-zh",
+    vectorModel: "bge-base-zh-v1.5",
+    vectorBaseURL: "http://127.0.0.1:18888/v1",
+    vectorTimeoutMs: 30000,
+  });
+  const { controller } = makeController(harness);
+  controller.applyOnnxSnapshot([
+    { presetId: "local-bge-base-zh", state: "installed", installed: true, dimensions: 768 },
+  ], { installed: true, installedVersion: "4.2.0" }, "");
+
+  const tree = renderSection(harness, controller);
+  // 找到模型卡主体按钮（data-tr-preset）——它必须触发 enablePreset 而不是 applyPreset。
+  const mains = collect(tree, (n) => n.props && n.props["data-tr-preset"] === "local-bge-base-zh");
+  assert.ok(mains.length > 0, "应渲染出模型卡主体按钮");
+  const main = mains[0];
+  assert.equal(main.props.role, undefined, "主体不再用 radio 语义（它是动作按钮，不是单选项）");
+
+  // 主体点击 → 走 enablePreset（validate + 保存），而不是只暂存的 applyPreset。
+  let enabled = null;
+  const originalEnable = controller.enablePreset.bind(controller);
+  controller.enablePreset = (id) => { enabled = id; return Promise.resolve(true); };
+  await main.props.onClick();
+  assert.equal(enabled, "local-bge-base-zh", "点卡片主体应切换到该模型");
+  controller.enablePreset = originalEnable;
+  controller.dispose();
+});
+
+test("已安装模型的卡片按钮文案是「切换到此模型」而不是含糊的「启用」", async () => {
+  const harness = loadControllerHarness({
+    vectorSearch: true,
+    vectorBackend: "local-onnx",
+    vectorPreset: "local-bge-base-zh",
+    vectorModel: "bge-base-zh-v1.5",
+    vectorBaseURL: "http://127.0.0.1:18888/v1",
+    vectorTimeoutMs: 30000,
+  });
+  const { controller } = makeController(harness);
+  controller.applyOnnxSnapshot([
+    { presetId: "local-bge-base-zh", state: "installed", installed: true, dimensions: 768 },
+    { presetId: "local-bge-small-zh", state: "not-installed", installed: false, dimensions: 512 },
+  ], { installed: true, installedVersion: "4.2.0" }, "");
+  const tree = renderSection(harness, controller);
+  const actions = collect(tree, (n) => n.props && n.props["data-tr-model-action"]);
+  const labels = Object.fromEntries(actions.map((b) => [b.props["data-tr-model-action"], walkText(b)]));
+  assert.equal(labels["local-bge-base-zh"], "切换到此模型", "已安装 → 明确说「切换到此模型」");
+  assert.equal(labels["local-bge-small-zh"], "下载并启用", "未安装 → 下载并启用");
+  controller.dispose();
+});
+
+test("当前使用的模型卡明确标出「当前使用中」", async () => {
+  const harness = loadControllerHarness({
+    vectorSearch: true,
+    vectorBackend: "local-onnx",
+    vectorPreset: "local-bge-base-zh",
+    vectorModel: "bge-base-zh-v1.5",
+    vectorBaseURL: "http://127.0.0.1:18888/v1",
+    vectorTimeoutMs: 30000,
+  });
+  const { controller } = makeController(harness);
+  controller.applyOnnxSnapshot([
+    { presetId: "local-bge-base-zh", state: "installed", installed: true, dimensions: 768 },
+    { presetId: "local-bge-small-zh", state: "installed", installed: true, dimensions: 512 },
+  ], { installed: true, installedVersion: "4.2.0" }, "");
+  const tree = renderSection(harness, controller);
+  const statuses = collect(tree, (n) => n.props && n.props["data-tr-model-status"]);
+  const inUse = statuses.filter((n) => n.props["data-tr-model-inuse"] === "true");
+  assert.equal(inUse.length, 1, "只有一张卡标记为当前使用中");
+  assert.match(walkText(inUse[0]), /当前使用中/);
+  controller.dispose();
+});
+
 test("非法 vectorBackend 配置：投影按 http 显示，保存 op 也写 http", async () => {
   const harness = loadControllerHarness({
     vectorSearch: true,
@@ -409,7 +486,7 @@ test("ONNX 卡状态与运行时：下载中显示进度，运行时未安装给
   const status = collect(tree, (node) => node.props && node.props["data-tr-model-status"] === "local-bge-small-zh")[0];
   assert.match(walkText(status), /42%.*100 B\/200 B.*50 B\/s/u);
   const action = collect(tree, (node) => node.props && node.props["data-tr-model-action"] === "local-bge-small-zh")[0];
-  assert.equal(walkText(action), "取消");
+  assert.equal(walkText(action), "取消下载");
   const progress = collect(tree, (node) => node.props && node.props["data-tr-progress"] === "local-bge-small-zh")[0];
   assert.equal(progress.props.style.width, "42%");
   const runtimeNode = collect(tree, (node) => node.props && node.props["data-tr-onnx-runtime"] !== undefined)[0];
@@ -441,9 +518,11 @@ test("ONNX 卡状态与运行时：下载中显示进度，运行时未安装给
     collect(tree, (node) => node.props && node.props["data-tr-onnx-runtime"] !== undefined)[0].props["data-tr-onnx-runtime"],
     "installed",
   );
+  // 「已安装」与「当前使用中」是两回事：当前选中的卡额外标出「当前使用中」，
+  // 用户才知道现在跑的到底是哪个模型。
   assert.equal(
     walkText(collect(tree, (node) => node.props && node.props["data-tr-model-status"] === "local-bge-small-zh")[0]),
-    "已安装",
+    "已安装 · 当前使用中",
   );
   controller.dispose();
 });
@@ -777,7 +856,15 @@ test("主设置渲染：五张卡片（4 本地 + 自定义），默认无配置
   assert.deepEqual(cards.map((card) => card.props["data-tr-preset"]), [
     "local-minilm-multilingual", "local-bge-small-zh", "local-bge-base-zh", "local-bge-m3", "custom",
   ]);
-  assert.equal(cards.every((card) => card.props.role === "radio"), true);
+  // 主体按钮不再是 radio：它是「切换到该模型并保存」的动作按钮，
+  // radio 语义（在一组里选一个且立即生效）与实际行为不符，会造成误解。
+  // 4 张内置卡的主体不再是 radio（它是「切换到该模型并保存」的动作按钮）；
+  // 「自定义本地端点」整张卡就是一个选项，保留 radio 语义。
+  assert.equal(cards.filter((card) => card.props.role === "radio").length, 1,
+    "只有「自定义」卡保留 radio 语义");
+  assert.equal(cards.filter((card) => card.props["data-tr-preset"] !== "custom"
+    && card.props.role !== undefined).length, 0,
+    "内置模型卡主体不应再用 radio 语义");
   const selected = cards.filter((card) => card.props["data-selected"] === "true");
   assert.equal(selected.length, 1);
   assert.equal(selected[0].props["data-tr-preset"], "local-bge-small-zh", "默认 512");
@@ -894,7 +981,7 @@ test("0.7.0 卡片渲染：下载中显示百分比/字节/速度/取消，失�
   const status = collect(tree, (node) => node.props && node.props["data-tr-model-status"] === "local-bge-small-zh")[0];
   assert.match(walkText(status), /42%.*100 B\/200 B.*50 B\/s/u);
   const action = collect(tree, (node) => node.props && node.props["data-tr-model-action"] === "local-bge-small-zh")[0];
-  assert.equal(walkText(action), "取消");
+  assert.equal(walkText(action), "取消下载");
   const progress = collect(tree, (node) => node.props && node.props["data-tr-progress"] === "local-bge-small-zh")[0];
   assert.equal(progress.props.style.width, "42%");
 
