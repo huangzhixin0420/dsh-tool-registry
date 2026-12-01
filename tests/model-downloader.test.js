@@ -206,6 +206,51 @@ test("真实本地 HTTP 下载：进度/原子发布/安装 manifest/维度自�
   await fsp.rm(root, { recursive: true, force: true });
 });
 
+test("镜像源没有该模型资产（HTTP 404）时自动回退到 Hugging Face 官方源", async () => {
+  // 生产实测：bge-m3 的资产在 Release tag `v0.8.0-bge-m3`，而镜像源只指向
+  // `v0.8.0` → 拼出的直链 404 → 整个下载失败。镜像与官方源应当互为兜底，
+  // 不能因为镜像缺一个资产就完全不可用。
+  const root = await tempRoot();
+  const fixture = specFor(1);
+  const { server } = makeFileServer(fixture.buffers);
+  const port = await listen(server);
+  fixture.spec.baseUrl = `http://127.0.0.1:${port}`;
+
+  let mirrorHits = 0;
+  let officialHits = 0;
+  const manager = managerFor(root, fixture.spec, {
+    // 镜像源：永远 404（模拟资产不在这个 tag 里）。
+    mirror: {
+      base: "http://127.0.0.1:9/mirror",
+      url: () => {
+        mirrorHits += 1;
+        return "http://127.0.0.1:9/mirror/test-model.tar.gz";
+      },
+      unpack: async () => { throw new Error("不应走到解包"); },
+    },
+    fetch: async (url, init) => {
+      if (String(url).includes("/mirror/")) {
+        mirrorHits += 1;
+        return { ok: false, status: 404, headers: { get: () => null }, body: null, async arrayBuffer() { return new ArrayBuffer(0); } };
+      }
+      officialHits += 1;
+      return await fetchViaHttp(url, init);
+    },
+  });
+
+  const started = await manager.start(fixture.spec.presetId);
+  assert.equal(started.state, "downloading");
+  const final = await waitForState(manager, fixture.spec.presetId, "installed");
+  assert.equal(final.percent, 100);
+  assert.equal(final.validation.ok, true);
+  assert.ok(mirrorHits > 0, "应先尝试镜像源");
+  assert.ok(officialHits > 0, "镜像 404 后应回退到官方源");
+  assert.equal(fs.existsSync(path.join(root, fixture.spec.target, "a.bin")), true);
+  manager.dispose();
+  await new Promise((resolve) => server.close(resolve));
+  await fsp.rm(root, { recursive: true, force: true });
+});
+
 test("已有合法模型：start 直接 installed，不发起下载，也不重复覆盖", async () => {
   const root = await tempRoot();
   const fixture = specFor(1);
