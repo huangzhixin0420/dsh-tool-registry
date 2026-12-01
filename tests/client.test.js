@@ -224,7 +224,7 @@ test("后端 spec：只认 http / local-onnx，非法值归一为 http（与服�
   }
 });
 
-test("后端切换：写入 vectorBackend，并把预设重置为该后端默认（http/local-onnx 均 512）", async () => {
+test("后端切换：写入 vectorBackend；该后端下无已装模型时用 512 维默认预设", async () => {
   const harness = loadControllerHarness({
     vectorSearch: true,
     vectorBackend: "http",
@@ -257,6 +257,51 @@ test("后端切换：写入 vectorBackend，并把预设重置为该后端默认
   byField = Object.fromEntries(harness.calls.saves[1].ops.map((op) => [op.field, op]));
   assert.equal(byField.vectorBackend.value, "http");
   assert.equal(byField.vectorBaseURL.value, "http://127.0.0.1:18888/v1");
+  controller.dispose();
+});
+
+test("后端切换：该后端下**已有安装好的模型**时优先选它，而不是 512 维默认", async () => {
+  // 生产实测的问题：用户装的是 base（768 维），切到 local-onnx 后预设却被
+  // 重置成没装过的 small（512 维），于是「下载完了但点启用没反应/没变化」。
+  const harness = loadControllerHarness({
+    vectorSearch: true,
+    vectorBackend: "http",
+    vectorPreset: "local-bge-small-zh",
+    vectorBaseURL: "http://127.0.0.1:18888/v1",
+    vectorModel: "bge-small-zh-v1.5",
+    vectorTimeoutMs: 30000,
+  });
+  const { controller } = makeController(harness);
+  // 伪造 ONNX 后端的状态快照：base 已装、small 未装。
+  controller.onnxStates = {
+    "local-bge-base-zh": { presetId: "local-bge-base-zh", state: "installed", installed: true, dimensions: 768 },
+    "local-bge-small-zh": { presetId: "local-bge-small-zh", state: "not-installed", installed: false, dimensions: 512 },
+  };
+
+  controller.inject().setBackend("local-onnx");
+  const projection = controller.projection();
+  assert.equal(projection.vectorBackend, "local-onnx");
+  assert.equal(projection.vectorPreset, "local-bge-base-zh", "应选中已安装的 base，而不是没装过的 small");
+  assert.equal(projection.vectorModel, "bge-base-zh-v1.5");
+  controller.dispose();
+});
+
+test("「启用」在前端找不到预设时给出**可见错误**，不再静默无反应", async () => {
+  const harness = loadControllerHarness({
+    vectorSearch: true,
+    vectorBackend: "local-onnx",
+    vectorPreset: "local-bge-small-zh",
+    vectorModel: "bge-small-zh-v1.5",
+    vectorBaseURL: "http://127.0.0.1:18888/v1",
+    vectorTimeoutMs: 30000,
+  });
+  const { controller } = makeController(harness);
+  // 传一个两个后端都不认识的 id → preset 为 null → 旧实现静默 return false。
+  const result = await controller.enablePreset("no-such-preset");
+  assert.equal(result, false);
+  const projection = controller.projection();
+  assert.ok(String(projection.modelError || "").length > 0, "必须显示错误文案，而不是静默");
+  assert.equal(projection.modelBusy, false, "按钮不能卡在 busy");
   controller.dispose();
 });
 

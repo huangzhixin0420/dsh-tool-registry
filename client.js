@@ -699,7 +699,17 @@
         return String(text === undefined || text === null ? "" : text);
       };
 
-      /** 当前后端（暂存值；非法值按 http 归一）。 */
+      /** 表单是否正在保存（诊断用；读取不抛错）。 */
+  function state_saving(controller) {
+    try {
+      var shell = controller.form.shell();
+      return shell && shell.saving === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 当前后端（暂存值；非法值按 http 归一）。 */
       ToolRegistryController.prototype.backend = function () {
         return normalizeBackend(this.fieldText("vectorBackend"));
       };
@@ -1005,7 +1015,30 @@
         var self = this;
         var backend = this.backend();
         var preset = findPresetForBackend(backend, presetId);
-        if (preset === null || typeof this.fetchImpl !== "function") return Promise.resolve(false);
+        // 诊断：此前「点了没反应」没有任何可见反馈（preset 为 null 时直接静默
+        // return false）。这里把关键判定写进控制台，便于定位。
+        if (typeof console !== "undefined" && console && typeof console.info === "function") {
+          console.info("[tool-registry] enablePreset", JSON.stringify({
+            presetId: presetId, backend: backend,
+            presetFound: preset !== null,
+            hasFetch: typeof this.fetchImpl === "function",
+            modelBusy: this.modelBusy, saving: state_saving(this),
+          }));
+        }
+        if (preset === null || typeof this.fetchImpl !== "function") {
+          if (typeof console !== "undefined" && console && typeof console.warn === "function") {
+            console.warn("[tool-registry] enablePreset 未执行：", preset === null ? "该后端下找不到此预设" : "页面没有 fetch");
+          }
+          // **必须给出可见反馈**：此前直接静默 return false，用户点按钮
+          // 什么也看不到，只能以为「点了没反应」。
+          this.modelBusy = false;
+          this.enabling = false;
+          this.modelError = preset === null
+            ? "当前后端下找不到这个模型预设，请先保存后端切换再启用"
+            : "当前页面无法访问模型 API（缺少 fetch），请刷新设置页后重试";
+          this.publishNow();
+          return Promise.resolve(false);
+        }
         var api = this.apiForBackend(backend);
         this.enabling = true;
         this.modelBusy = true;
@@ -1091,7 +1124,19 @@
         var next = normalizeBackend(backend);
         if (next === this.backend()) return;
         this.actions.edit("vectorBackend", next);
-        var preset = findPresetForBackend(next, DEFAULT_PRESET_BY_BACKEND[next]);
+        // 切后端时**优先选该后端下已安装的模型**：先前固定用「默认预设」（512 维
+        // small），用户明明装的是 base，却要再去点一张没装过的卡才能启用——
+        // 表现为「下载完了但点启用没反应/没变化」。
+        var states = this.statesForBackend(next);
+        var installedId = "";
+        for (var key in states) {
+          if (!Object.prototype.hasOwnProperty.call(states, key)) continue;
+          var st = states[key];
+          if (st && (st.installed === true || st.state === "installed")) { installedId = key; break; }
+        }
+        var preset = installedId.length > 0
+          ? findPresetForBackend(next, installedId)
+          : findPresetForBackend(next, DEFAULT_PRESET_BY_BACKEND[next]);
         if (preset !== null) {
           this.actions.edit("vectorPreset", preset.id);
           this.actions.edit("vectorModel", preset.model);
