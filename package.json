@@ -26,6 +26,7 @@
     "index.js",
     "client.js",
     "lib/**",
+    "runtime-package-lock.json",
     "cordis.patch.yml",
     "LICENSE",
     "README.md"
