@@ -926,6 +926,14 @@ export function apply(ctx, config) {
         manager: onnxManager,
         installer: onnxInstaller,
         logger: ctx.logger,
+        // validate 端点做**真实推理自检**（加载权重跑一次、核对输出维度），
+        // 不只是查文件在不在——权重截断/外部权重缺一半/运行时不对都只有
+        // 真跑一次才暴露。已有成功结果会复用，不重复加载。
+        validateLocally: createLocalValidator({
+          runtimeDir: onnxInstaller.runtimeDir,
+          modelRoot: onnxModelRoot,
+          logger: ctx.logger,
+        }),
       }),
       "tool-registry: ONNX 模型 API",
     );

@@ -600,6 +600,7 @@
         ".tr-progress{width:100%;height:3px;margin-top:3px;overflow:hidden;border-radius:999px;background:var(--dsw-alias-border-l2)}",
         ".tr-progressBar{height:100%;background:var(--dsw-alias-state-business-primary);transition:width .2s ease}",
         ".tr-modelError{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary);overflow-wrap:anywhere}",
+        ".tr-modelNote{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}",
         ".tr-vectorPanel{display:flex;flex-direction:column;gap:8px}",
         ".tr-onnx{display:flex;flex-direction:column;gap:4px;margin-top:2px}",
         ".tr-onnxRow{display:flex;align-items:center;justify-content:space-between;gap:8px}",
@@ -1366,7 +1367,13 @@
                 className: "tr-modelError",
                 "data-tr-model-error": preset.id,
                 children: String(modelStatus.error)
-              }, "error") : null
+              }, "error") : null,
+              // 下载过程中的提示（如「连接中断，正在续传」）：不是错误，用中性色。
+              modelStatus && modelStatus.note ? jsx("span", {
+                className: "tr-modelNote",
+                "data-tr-model-note": preset.id,
+                children: String(modelStatus.note)
+              }, "note") : null
             ]
           });
         });
