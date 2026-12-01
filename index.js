@@ -132,6 +132,7 @@ import { registerModelApi } from "./lib/model-api.js";
 import { LocalOnnxBackend } from "./lib/onnx/backend.js";
 import { registerOnnxModelApi } from "./lib/onnx/model-api.js";
 import { ONNX_MODEL_SPECS, resolveOnnxModelRoot } from "./lib/onnx/model-manifest.js";
+import { createMirrorSource } from "./lib/onnx/mirror-source.js";
 import { PINNED_TRANSFORMERS_VERSION, RuntimeInstaller } from "./lib/onnx/runtime-installer.js";
 import {
   DEFAULT_VECTOR_BASE_URL,
@@ -315,6 +316,7 @@ function createLocalOnnxRuntime(ctx, settings) {
       dataDir: dshHomePath("storages", "tool-registry"),
       model: settings.model,
       logger: ctx.logger,
+      ...(settings.modelMirror === undefined ? {} : { mirrorBase: settings.modelMirror }),
     });
     // 缓存键用复合键（后端:模型名），跨后端不复用错空间的向量。
     const store = new VectorStore({ file, model: backend.model, logger: ctx.logger });
@@ -388,6 +390,7 @@ export const BEHAVIOR_FIELDS = Object.freeze([
   "autoMetadata",
   "vectorSearch",
   "vectorBackend",
+  "vectorModelMirror",
   "vectorBaseURL",
   "vectorModel",
   "vectorApiKey",
@@ -413,6 +416,13 @@ export const Config = z.object({
    * 跨系统通用）。默认 `http`——既有部署正在用 HTTP 路线，改默认值等于
    * 让升级即行为变更；`local-onnx` 由用户在设置页显式选择。 */
   vectorBackend: z.union([z.const("http"), z.const("local-onnx")]).default("http").volatile(),
+  /** 模型源（只影响 ONNX 路线的**权重获取**，不影响检索请求）：空串 = 不启用，
+   * 按清单逐文件从 `https://hf-mirror.com` 下载（0.8.0 既有行为，逐字不变）；
+   * 填 `http(s)` 绝对地址（镜像根，如 GitHub Release 的
+   * `https://github.com/<owner>/<repo>/releases/download/<tag>`）则改下整包
+   * `<镜像根>/<presetId>.tar.gz`，解包后仍逐文件核对清单 SHA-256。
+   * 非 http(s) 地址一律归一为空串（回落默认源）。 */
+  vectorModelMirror: z.string().default("").volatile(),
   /** 本机 OpenAI 兼容 embeddings 服务基址；0.6.0 默认 18888 本地服务，
    * 实际请求 `{vectorBaseURL}/embeddings`。服务必须按 `model` 路由到本地模型。 */
   vectorBaseURL: z.string().default(DEFAULT_VECTOR_BASE_URL).volatile(),
@@ -887,6 +897,11 @@ export function apply(ctx, config) {
       logger: ctx.logger,
       specs: ONNX_MODEL_SPECS,
       root: resolveOnnxModelRoot(),
+      // 设置页的「下载并启用」与运行时的按需下载必须用同一个源，否则会出现
+      // 「页面显示已装好、检索却说没装」的错觉。
+      ...(vectorSettings.modelMirror === undefined || vectorSettings.modelMirror.length === 0
+        ? {}
+        : { mirror: createMirrorSource({ base: vectorSettings.modelMirror }) }),
     });
     const onnxInstaller = new RuntimeInstaller(
       dshHomePath("storages", "tool-registry"),
@@ -1115,11 +1130,14 @@ export {
   DEFAULT_VECTOR_API_KEY_ENV,
   DEFAULT_VECTOR_BASE_URL,
   DEFAULT_VECTOR_MODEL,
+  DEFAULT_VECTOR_MODEL_MIRROR,
   DEFAULT_VECTOR_TIMEOUT_MS,
   defaultVectorConfig,
   isVectorConfigured,
+  normalizeMirrorBase,
   readVectorConfig,
 } from "./lib/vector-config.js";
+export { assertSafeMemberPath, createMirrorSource, unpackMirrorArchive } from "./lib/onnx/mirror-source.js";
 export {
   CUSTOM_PRESET_ID,
   DEFAULT_VECTOR_PRESET,

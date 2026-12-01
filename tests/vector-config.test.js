@@ -16,6 +16,7 @@ import {
   MAX_VECTOR_TIMEOUT_MS,
   defaultVectorConfig,
   isVectorConfigured,
+  normalizeMirrorBase,
   readVectorConfig,
 } from "../lib/vector-config.js";
 
@@ -24,6 +25,8 @@ const LOCAL_URL = "http://127.0.0.1:18888/v1";
 const LOCAL_DEFAULTS = {
   vectorSearch: false,
   backend: "http",
+  // 模型源默认空串 = 不启用镜像，走既有 HF 逐文件下载（升级不改行为）。
+  modelMirror: "",
   baseURL: LOCAL_URL,
   model: "bge-small-zh-v1.5",
   apiKey: "",
@@ -134,6 +137,7 @@ test("解包字段级 volatile 引用与整份配置的顶层 volatile", () => {
   assert.deepEqual(readVectorConfig(fieldLevel), {
     vectorSearch: true,
     backend: "http",
+    modelMirror: "",
     baseURL: LOCAL_URL,
     model: "bge-m3",
     apiKey: "sk-x",
@@ -185,7 +189,7 @@ test("readConfig 的键集不受向量配置污染（老契约逐字不变）", 
 
 test("向量配置忽略未知字段，输出键集固定", () => {
   const parsed = readVectorConfig({ vectorSearch: true, autoTranslate: true, mystery: 1 });
-  assert.deepEqual(Object.keys(parsed), ["vectorSearch", "backend", "baseURL", "model", "apiKey", "apiKeyEnv", "timeoutMs", "preset"]);
+  assert.deepEqual(Object.keys(parsed), ["vectorSearch", "backend", "modelMirror", "baseURL", "model", "apiKey", "apiKeyEnv", "timeoutMs", "preset"]);
 });
 
 test("Config schema 默认值：本地 512、30s、空凭据、默认预设 512", () => {
@@ -226,4 +230,42 @@ test("isVectorConfigured 只看 baseURL 与 model（本地无密钥）", () => {
   assert.equal(isVectorConfigured({ baseURL: "http://127.0.0.1:18888/v1", model: "" }), false);
   assert.equal(isVectorConfigured({ baseURL: "http://127.0.0.1:18888/v1", model: "m" }), true);
   assert.equal(isVectorConfigured(readVectorConfig({})), true, "新配置默认即可用（本地服务在跑时）");
+});
+
+// ---- 模型源（镜像） ----
+
+test("vectorModelMirror：默认空串，非 http(s) 绝对地址一律归一为空串", () => {
+  assert.equal(readVectorConfig({}).modelMirror, "", "默认不启用镜像源");
+  assert.equal(readVectorConfig(undefined).modelMirror, "");
+  assert.equal(
+    readVectorConfig({ vectorModelMirror: " https://github.com/o/r/releases/download/v0.8.0/ " }).modelMirror,
+    "https://github.com/o/r/releases/download/v0.8.0",
+    "去首尾空白与尾部斜杠",
+  );
+  assert.equal(readVectorConfig({ vectorModelMirror: "http://10.0.0.2:8080/models" }).modelMirror, "http://10.0.0.2:8080/models");
+  for (const bad of ["", "   ", "ftp://x/y", "example.test/x", "/var/models", "file:///tmp/x", 123, null]) {
+    assert.equal(readVectorConfig({ vectorModelMirror: bad }).modelMirror, "", `应归一为空串：${String(bad)}`);
+  }
+});
+
+test("vectorModelMirror 解包 volatile 引用；引用抛错时归空串（绝不抛给 apply）", () => {
+  assert.equal(readVectorConfig({ vectorModelMirror: { get: () => "https://m.test/v1" } }).modelMirror, "https://m.test/v1");
+  const breaking = { get: () => { throw new Error("boom"); } };
+  assert.equal(readVectorConfig({ vectorModelMirror: breaking }).modelMirror, "");
+  // 整个配置的 volatile 引用仍然只在顶层解一次。
+  assert.equal(
+    readVectorConfig({ get: () => ({ vectorModelMirror: "https://m.test/v2" }) }).modelMirror,
+    "https://m.test/v2",
+  );
+});
+
+test("normalizeMirrorBase 与服务端 schema 默认值一致（默认不启用镜像源）", () => {
+  assert.equal(normalizeMirrorBase("https://m.test/v1/"), "https://m.test/v1");
+  assert.equal(normalizeMirrorBase("  "), "");
+  assert.equal(normalizeMirrorBase(null), "");
+  const resolved = Config({});
+  const field = resolved.vectorModelMirror;
+  assert.equal(field && typeof field.get === "function" ? field.get() : field, "");
+  assert.equal(Config.dict.vectorModelMirror?.meta?.volatile, true, "改镜像源要能触发 runtime 重建");
+  assert.equal(readVectorConfig(resolved).modelMirror, "");
 });

@@ -577,14 +577,14 @@ test("normalizeTimeoutText 夹紧范围，parseTimeout 只认 1..120000 整数",
   assert.equal(t.parseTimeout("120001"), undefined);
 });
 
-test("九个字段 + 隐藏 vectorApiKeyEnv，无 secret 通道", () => {
+test("十个字段 + 隐藏 vectorApiKeyEnv，无 secret 通道", () => {
   const harness = loadControllerHarness();
   const { controller } = makeController(harness);
   const { specs, secrets } = harness.calls.constructs[0];
   assert.deepEqual(specs.map((spec) => spec.field), harness.module.__test.FIELD_ORDER);
   assert.deepEqual(harness.module.__test.FIELD_ORDER, [
-    "enabled", "autoMetadata", "vectorSearch", "vectorBackend", "vectorPreset",
-    "vectorBaseURL", "vectorModel", "vectorApiKeyEnv", "vectorTimeoutMs",
+    "enabled", "autoMetadata", "vectorSearch", "vectorBackend", "vectorModelMirror",
+    "vectorPreset", "vectorBaseURL", "vectorModel", "vectorApiKeyEnv", "vectorTimeoutMs",
   ]);
   assert.deepEqual(secrets, [], "0.6.0 不再有 write-only secret");
   assert.deepEqual(harness.module.__test.VECTOR_API_KEY_ENV_SPEC.parse(""), { kind: "set", value: "" });
@@ -1110,4 +1110,59 @@ test("0.7.2 严格 Window timers：下载中 dispose 清理轮询 timer，不抛
   controller.dispose();
   assert.equal(timers.pending(), 0, "dispose 必须清理轮询 timer");
   assert.equal(timers.calls.clear.length, 1);
+});
+
+// ---- 0.8.0 模型源（镜像地址） ----
+
+test("ONNX 后端高级区有镜像地址输入框：留空 = 默认 HF 源，编辑写 vectorModelMirror", async () => {
+  const harness = loadControllerHarness({
+    vectorSearch: true,
+    vectorBackend: "local-onnx",
+    vectorPreset: "local-bge-small-zh",
+    vectorModel: "bge-small-zh-v1.5",
+    vectorTimeoutMs: 30000,
+    vectorModelMirror: "https://github.com/huangzhixin0420/dsh-onnx-models/releases/download/v0.8.0",
+  });
+  const { controller } = makeController(harness);
+  controller.inject().setAdvancedOpen(true);
+  const tree = renderSection(harness, controller);
+  const inputs = collect(tree, (node) => node.props && node.props["data-tr-model-mirror"] === true);
+  assert.equal(inputs.length, 1, "ONNX 后端必须有且只有一个镜像地址输入框");
+  const input = inputs[0];
+  assert.equal(input.props.value, "https://github.com/huangzhixin0420/dsh-onnx-models/releases/download/v0.8.0");
+  assert.equal(input.props.disabled, false);
+  // 留空说明必须写在界面上，否则用户不知道空串等价于「走默认源」。
+  const hints = collect(tree, (node) => typeof node.props?.children === "string" && node.props.children.includes("留空 = 默认源"));
+  assert.equal(hints.length, 1);
+
+  controller.inject().editVectorField("vectorModelMirror", "  https://mirror.test/onnx/  ");
+  assert.equal(controller.projection().vectorModelMirror, "https://mirror.test/onnx/");
+  await controller.save();
+  const byField = Object.fromEntries(harness.calls.saves[0].ops.map((op) => [op.field, op]));
+  assert.equal(byField.vectorModelMirror.value, "https://mirror.test/onnx/");
+
+  // 清空 = 显式写空串（回落默认源），不是「不提交」。
+  controller.inject().editVectorField("vectorModelMirror", "");
+  await controller.save();
+  const cleared = Object.fromEntries(harness.calls.saves[1].ops.map((op) => [op.field, op]));
+  assert.deepEqual(cleared.vectorModelMirror, { kind: "set", field: "vectorModelMirror", value: "" });
+  controller.dispose();
+});
+
+test("HTTP 后端不渲染镜像地址输入框（该字段只对 ONNX 路线生效）", () => {
+  const harness = loadControllerHarness({
+    vectorSearch: true,
+    vectorBackend: "http",
+    vectorBaseURL: "http://127.0.0.1:18888/v1",
+    vectorModel: "bge-small-zh-v1.5",
+    vectorTimeoutMs: 30000,
+  });
+  const { controller } = makeController(harness);
+  controller.inject().setAdvancedOpen(true);
+  const tree = renderSection(harness, controller);
+  assert.equal(collect(tree, (node) => node.props && node.props["data-tr-model-mirror"] === true).length, 0);
+  // 但字段仍在表单里（切回 ONNX 时原值不丢）。
+  assert.ok(harness.module.__test.FIELD_ORDER.includes("vectorModelMirror"));
+  assert.equal(harness.module.__test.VECTOR_MODEL_MIRROR_SPEC.parse("  ").value, "");
+  controller.dispose();
 });

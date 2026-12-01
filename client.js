@@ -29,6 +29,8 @@
 //   autoMetadata: boolean     —— 自动双语词表；默认 true
 //   vectorSearch: boolean     —— 向量检索开关；默认 false（零向量请求）
 //   vectorBackend: string     —— "http"（默认）或 "local-onnx"（插件自带推理）
+//   vectorModelMirror: string —— 模型源（只对 ONNX 路线生效）：空串 = 默认 HF 逐文件
+//                                下载；填 http(s) 镜像根则改下整包 <presetId>.tar.gz
 //   vectorPreset: string      —— 上次点选的模型卡片 id（展示/兼容提示，非第二真相）
 //   vectorBaseURL: string     —— 本机 OpenAI 兼容 embeddings 端点基址
 //   vectorModel: string       —— embedding 模型名（同时是向量缓存隔离键）
@@ -212,6 +214,7 @@
     "autoMetadata",
     "vectorSearch",
     "vectorBackend",
+    "vectorModelMirror",
     "vectorPreset",
     "vectorBaseURL",
     "vectorModel",
@@ -402,6 +405,16 @@
     parse: function (text) { return { kind: "set", value: normalizeBackend(text) }; }
   };
 
+  /**
+   * 模型源（镜像根地址）spec：空文本**显式写空串**（= 走默认 HF 源），
+   * 非空则去空白写入；地址合法性由服务端 normalizeMirrorBase 兜底（非法归空）。
+   */
+  var VECTOR_MODEL_MIRROR_SPEC = {
+    field: "vectorModelMirror",
+    format: function (value) { return normalizeText(value, ""); },
+    parse: function (text) { return { kind: "set", value: normalizeText(text, "") }; }
+  };
+
   var VECTOR_PRESET_SPEC = {
     field: "vectorPreset",
     format: function (value) {
@@ -438,6 +451,7 @@
     AUTO_METADATA_SPEC,
     VECTOR_SEARCH_SPEC,
     VECTOR_BACKEND_SPEC,
+    VECTOR_MODEL_MIRROR_SPEC,
     VECTOR_PRESET_SPEC,
     VECTOR_BASE_URL_SPEC,
     VECTOR_MODEL_SPEC,
@@ -732,6 +746,7 @@
           vectorSearch: vectorSearch,
           vectorBackend: backend,
           vectorPreset: this.fieldText("vectorPreset"),
+          vectorModelMirror: this.fieldText("vectorModelMirror").trim(),
           selectedPreset: selection,
           vectorBaseURL: baseURL.trim(),
           vectorModel: model.trim(),
@@ -1367,6 +1382,29 @@
                 disabled: formDisabled,
                 onEdit: function (text) { props.editVectorField("vectorBaseURL", text); }
               }, "baseURL"),
+              // 模型源只对 ONNX 路线生效：HTTP 路线的权重不经过插件下载器。
+              isOnnx ? jsxs("div", {
+                className: "tr-field",
+                children: [
+                  jsx("label", { className: "tr-label", htmlFor: "tr-vector-model-mirror", children: "模型源（镜像地址）" }),
+                  jsx("input", {
+                    id: "tr-vector-model-mirror",
+                    className: "tr-input tr-mono",
+                    type: "text",
+                    value: state.vectorModelMirror,
+                    placeholder: "https://github.com/o/r/releases/download/v0.8.0",
+                    disabled: formDisabled,
+                    spellCheck: false,
+                    autoComplete: "off",
+                    "data-tr-model-mirror": true,
+                    onChange: function (event) { props.editVectorField("vectorModelMirror", event.target.value); }
+                  }),
+                  jsx("div", {
+                    className: "tr-hint",
+                    children: "留空 = 默认源（hf-mirror.com 逐文件下载）；填镜像根地址则改下整包「模型 id.tar.gz」，解包后仍逐文件校验 SHA-256。内网机器填这里。"
+                  })
+                ]
+              }, "mirror") : null,
               jsx(TextField, {
                 id: "tr-vector-model",
                 label: "模型名",
@@ -1685,6 +1723,7 @@
         AUTO_METADATA_SPEC: AUTO_METADATA_SPEC,
         VECTOR_SEARCH_SPEC: VECTOR_SEARCH_SPEC,
         VECTOR_BACKEND_SPEC: VECTOR_BACKEND_SPEC,
+        VECTOR_MODEL_MIRROR_SPEC: VECTOR_MODEL_MIRROR_SPEC,
         VECTOR_PRESET_SPEC: VECTOR_PRESET_SPEC,
         VECTOR_BASE_URL_SPEC: VECTOR_BASE_URL_SPEC,
         VECTOR_MODEL_SPEC: VECTOR_MODEL_SPEC,
