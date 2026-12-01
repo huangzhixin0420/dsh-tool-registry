@@ -23,6 +23,7 @@ const LOCAL_URL = "http://127.0.0.1:18888/v1";
 
 const LOCAL_DEFAULTS = {
   vectorSearch: false,
+  backend: "http",
   baseURL: LOCAL_URL,
   model: "bge-small-zh-v1.5",
   apiKey: "",
@@ -132,6 +133,7 @@ test("解包字段级 volatile 引用与整份配置的顶层 volatile", () => {
   };
   assert.deepEqual(readVectorConfig(fieldLevel), {
     vectorSearch: true,
+    backend: "http",
     baseURL: LOCAL_URL,
     model: "bge-m3",
     apiKey: "sk-x",
@@ -183,7 +185,7 @@ test("readConfig 的键集不受向量配置污染（老契约逐字不变）", 
 
 test("向量配置忽略未知字段，输出键集固定", () => {
   const parsed = readVectorConfig({ vectorSearch: true, autoTranslate: true, mystery: 1 });
-  assert.deepEqual(Object.keys(parsed), ["vectorSearch", "baseURL", "model", "apiKey", "apiKeyEnv", "timeoutMs", "preset"]);
+  assert.deepEqual(Object.keys(parsed), ["vectorSearch", "backend", "baseURL", "model", "apiKey", "apiKeyEnv", "timeoutMs", "preset"]);
 });
 
 test("Config schema 默认值：本地 512、30s、空凭据、默认预设 512", () => {

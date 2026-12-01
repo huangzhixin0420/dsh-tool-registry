@@ -66,11 +66,12 @@ test("0.5.0 事故复现：真实 Loader 对 volatile-only 配置变化不 dispo
   await ctx.fiber.dispose();
 });
 
-test("行为字段清单：8 个字段，vectorPreset 是纯 UI 状态不在其中", () => {
+test("行为字段清单：9 个字段，vectorPreset 是纯 UI 状态不在其中", () => {
   assert.deepEqual([...BEHAVIOR_FIELDS], [
     "enabled",
     "autoMetadata",
     "vectorSearch",
+    "vectorBackend",
     "vectorBaseURL",
     "vectorModel",
     "vectorApiKey",
