@@ -22,7 +22,7 @@ import { createScope } from "@deepseek-ai/dsh-scope";
 
 import { installOnAgent, readVectorConfig } from "../index.js";
 import { EmbeddingError } from "../lib/embeddings.js";
-import { VectorStore } from "../lib/vector-index.js";
+import { VectorStore, vectorDocument } from "../lib/vector-index.js";
 import { VectorSearchCoordinator } from "../lib/vector-search.js";
 
 const SETTINGS = { enabled: true };
@@ -328,13 +328,13 @@ test("目录新增工具时只 embedding 新工具（增量维护）", async () 
   });
   await runtime.callTool("tool_search", { query: "read" });
   await coordinator.idle();
-  assert.deepEqual(client.calls, [["read\nRead a UTF-8 text file."]], "首次只算目录里已有的工具");
+  assert.deepEqual(client.calls, [[vectorDocument({ name: "read", description: "Read a UTF-8 text file." })]], "首次只算目录里已有的工具");
 
   // 目录里新增一个工具（root 注册，实时目录即时反映）。
   runtime.ctx.tools.register(makeTool("grep", "Search file contents with a regular expression."));
   await runtime.callTool("tool_search", { query: "read" });
   await coordinator.idle();
-  assert.deepEqual(client.calls[1], ["grep\nSearch file contents with a regular expression."], "只补新增工具");
+  assert.deepEqual(client.calls[1], [vectorDocument({ name: "grep", description: "Search file contents with a regular expression." })], "只补新增工具");
   assert.deepEqual(client.calls[2], ["read"], "第二次搜索的查询向量（同一查询串后续会命中缓存）");
   assert.equal(client.calls.length, 3);
   // 第三次搜索：目录与查询都没变 → 既不重复索引，也不重复查询向量。
