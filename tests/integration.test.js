@@ -149,47 +149,48 @@ test("旧 YAML 残留字段被忽略：不崩、不展示、不使用", () => {
 // 分页参数
 // ============================================================
 
-test("空查询默认返回前 30 条（offset=0, limit=30）", async () => {
+test("空查询默认返回前 8 条（offset=0, limit=8）", async () => {
   const names = Array.from({ length: 45 }, (_, i) => `tool_${String(i).padStart(2, "0")}`);
   const { step, callTool } = await harness({ rootToolNames: names });
   const { toolSet } = await step();
   const result = await callTool("tool_search", { query: "" }, toolSet);
   assert.equal(result.offset, 0, "默认 offset 必须是 0");
-  assert.equal(result.hits.length, 30, "默认 limit 必须是 30");
+  assert.equal(result.hits.length, 8, "默认 limit 必须是 8");
   assert.equal(result.total, 45);
-  assert.equal(result.nextOffset, 30, "还有下一页时 nextOffset 必须是下一页起点");
+  assert.equal(result.nextOffset, 8, "还有下一页时 nextOffset 必须是下一页起点");
 });
 
-test("limit 非整数时退回默认 30", async () => {
+test("limit 非整数时退回默认 8", async () => {
   const names = Array.from({ length: 45 }, (_, i) => `tool_${String(i).padStart(2, "0")}`);
   const { step, callTool } = await harness({ rootToolNames: names });
   const { toolSet } = await step();
   // schema 层要求有限的 number：NaN/null/字符串都会被 DSH 校验拒绝；
   // 本测试验证的是「是有限 number 但不是整数」（1.5）的宽容回退。
   const result = await callTool("tool_search", { query: "", limit: 1.5 }, toolSet);
-  assert.equal(result.hits.length, 30, "limit=1.5 必须退回默认 30");
+  assert.equal(result.hits.length, 8, "limit=1.5 必须退回默认 8");
 });
 
-test("limit 夹紧到 1–50", async () => {
+test("limit 夹紧到 1–20", async () => {
   const names = Array.from({ length: 60 }, (_, i) => `tool_${String(i).padStart(2, "0")}`);
   const { step, callTool } = await harness({ rootToolNames: names });
   const { toolSet } = await step();
   const zero = await callTool("tool_search", { query: "", limit: 0 }, toolSet);
   assert.equal(zero.hits.length, 1, "limit=0 必须夹到 1");
   const huge = await callTool("tool_search", { query: "", limit: 999 }, toolSet);
-  assert.equal(huge.hits.length, 50, "limit=999 必须夹到 50");
-  assert.equal(huge.nextOffset, 50, "60 条第 2 页还有 10 条");
-  assert.equal(MAX_LIMIT, 50);
-  assert.equal(DEFAULT_LIMIT, 30);
+  assert.equal(huge.hits.length, 20, "limit=999 必须夹到 20");
+  assert.equal(huge.nextOffset, 20, "60 条第 2 页还有 40 条");
+  assert.equal(MAX_LIMIT, 20);
+  assert.equal(DEFAULT_LIMIT, 8);
 });
 
 test("offset 非负整数，负数退回 0", async () => {
   const names = Array.from({ length: 40 }, (_, i) => `tool_${String(i).padStart(2, "0")}`);
   const { step, callTool } = await harness({ rootToolNames: names });
   const { toolSet } = await step();
-  const page2 = await callTool("tool_search", { query: "", offset: 30 }, toolSet);
-  assert.equal(page2.offset, 30);
-  assert.equal(page2.hits.length, 10);
+  // 默认页 8 条：offset=32 是最后一页（32–39 共 8 条），nextOffset 必须为 null。
+  const page2 = await callTool("tool_search", { query: "", offset: 32 }, toolSet);
+  assert.equal(page2.offset, 32);
+  assert.equal(page2.hits.length, 8);
   // 简报契约：nextOffset 显式为「下一页偏移或 null」，末页必须是键存在且值为 null。
   assert.equal("nextOffset" in page2, true, "末页也必须显式携带 nextOffset 键");
   assert.equal(page2.nextOffset, null, "末页 nextOffset 必须显式为 null");
@@ -197,6 +198,40 @@ test("offset 非负整数，负数退回 0", async () => {
   assert.equal(negative.offset, 0, "负 offset 必须退回 0");
   const fractional = await callTool("tool_search", { query: "", offset: 2.5 }, toolSet);
   assert.equal(fractional.offset, 0, "非整数 offset 必须退回 0");
+});
+
+test("默认页 8 条：非空查询命中溢出时 nextOffset=8 且渲染提示 refine（0.10.0）", async () => {
+  const names = Array.from({ length: 12 }, (_, i) => `file_tool_${String(i).padStart(2, "0")}`);
+  const { ctx, agent, step, callTool } = await harness({ rootToolNames: names });
+  const { toolSet } = await step();
+  // ① 默认不带 limit：只返回 8 条（不再顶到旧的 30 条）。
+  const result = await callTool("tool_search", { query: "file" }, toolSet);
+  assert.equal(result.total, 12, "前置：12 条全部命中");
+  assert.equal(result.hits.length, 8, "默认不带 limit 时返回条数必须 = DEFAULT_LIMIT(8)");
+  assert.equal(result.hits.length, DEFAULT_LIMIT, "默认页大小必须等于 DEFAULT_LIMIT");
+  // ③ 命中数 > 页大小：nextOffset 必须是 8（下一页起点 = 默认页大小）。
+  assert.equal(result.nextOffset, 8, "命中 12 > 8 时 nextOffset 必须等于 8");
+  // ④ 被截断的查询：footer 保留「N of M」结构，并追加 refine 建议。
+  const definition = ctx.tools.view(agent).visible.get("tool_search");
+  const text = definition.output.render({ query: "file" }, result).map((b) => b.text ?? "").join("\n");
+  assert.match(text, /8 of 12/, "footer 必须保留「N of M」可解析结构");
+  assert.match(text, /truncated: refine the query/i, "截断时必须提示优先细化查询");
+  assert.match(text, /offset/, "确实需要更宽视图时仍应说明可用 offset 翻页");
+  // 空查询（浏览目录）保持原有文案：不出现 refine 建议。
+  const browse = await callTool("tool_search", { query: "" }, toolSet);
+  const browseText = definition.output.render({ query: "" }, browse).map((b) => b.text ?? "").join("\n");
+  assert.match(browseText, /8 of 12/, "浏览目录的 footer 结构不变");
+  assert.doesNotMatch(browseText, /refine/i, "空查询浏览不得出现 refine 建议");
+});
+
+test("limit=999 被夹到 20 且 nextOffset 为 20（0.10.0 上限收紧）", async () => {
+  const names = Array.from({ length: 60 }, (_, i) => `tool_${String(i).padStart(2, "0")}`);
+  const { step, callTool } = await harness({ rootToolNames: names });
+  const { toolSet } = await step();
+  const huge = await callTool("tool_search", { query: "", limit: 999 }, toolSet);
+  assert.equal(huge.hits.length, MAX_LIMIT, "limit=999 必须夹到 MAX_LIMIT(20)");
+  assert.equal(huge.hits.length, 20, "上限必须收到 20 条");
+  assert.equal(huge.nextOffset, 20, "60 条按 20 条分页，下一页从 20 开始");
 });
 
 test("末页之后 nextOffset 显式为 null 且返回空 hits", async () => {

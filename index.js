@@ -153,6 +153,7 @@ import { ShadowRegistry } from "./lib/shadow.js";
 import {
   DEFAULT_LIMIT,
   MAX_DESCRIPTION_LENGTH,
+  MAX_LIMIT,
   matchEntries,
   normalizePageArgs,
   oneLineSummary,
@@ -545,7 +546,7 @@ export function installOnAgent(ctx, config, options = {}) {
       },
       limit: {
         type: "number",
-        description: `Page size (1-50, default ${DEFAULT_LIMIT}).`,
+        description: `Page size (1-${MAX_LIMIT}, default ${DEFAULT_LIMIT}). Raise it only when you need a wider overview; if a query returns more than this, it is usually too broad — refine the query instead of paging.`,
       },
       offset: {
         type: "number",
@@ -577,7 +578,7 @@ export function installOnAgent(ctx, config, options = {}) {
           nextOffset: { oneOf: [{ type: "integer" }, { type: "null" }], required: true },
         },
       },
-      render: (_args, value) => {
+      render: (args, value) => {
         if (value.hits.length === 0) {
           // 两种空结果要区分：
           // - 空查询（浏览目录）翻页越界：目录本身非空，提示用 nextOffset 回到
@@ -589,8 +590,15 @@ export function installOnAgent(ctx, config, options = {}) {
           return [{ type: "text", text: "No matching tools. Call tool_search with an empty query (\"\") to browse the whole catalog." }];
         }
         const lines = value.hits.map((hit) => `- ${hit.name}${hit.activated ? " (already activated)" : ""}: ${hit.description}`);
+        // 空查询是「浏览目录」：翻页是正常用法，footer 文案保持原样。
+        // 非空查询被截断：优先建议**细化查询**而不是继续翻页——默认页只有
+        // DEFAULT_LIMIT 条，命中溢出通常说明查询太宽，翻页只会把更多噪声灌进上下文。
+        const queried = typeof args?.query === "string" && args.query.trim().length > 0;
+        const truncationHint = queried && value.nextOffset !== null
+          ? " This result is truncated: refine the query with a more specific term; only page with offset if you really need the wider view."
+          : "";
         const footer = value.nextOffset !== null
-          ? `\nShowing ${value.hits.length} of ${value.total} (from offset ${value.offset}). Next page: offset ${value.nextOffset}.`
+          ? `\nShowing ${value.hits.length} of ${value.total} (from offset ${value.offset}). Next page: offset ${value.nextOffset}.${truncationHint}`
           : `\n${value.hits.length} of ${value.total} tool(s) shown (from offset ${value.offset}). Activate only the tools you need for this task.`;
         return [{ type: "text", text: `${lines.join("\n")}${footer}` }];
       },

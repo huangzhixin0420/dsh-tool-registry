@@ -62,33 +62,33 @@ test("isVolatileRef 只认带 get() 的对象", () => {
 // 分页参数
 // ============================================================
 
-test("normalizePageArgs 默认 offset=0 limit=30", () => {
-  assert.deepEqual(normalizePageArgs({}), { offset: 0, limit: 30 });
-  assert.deepEqual(normalizePageArgs(), { offset: 0, limit: 30 });
-  assert.deepEqual(normalizePageArgs(undefined), { offset: 0, limit: 30 });
-  assert.equal(DEFAULT_LIMIT, 30);
-  assert.equal(MAX_LIMIT, 50);
+test("normalizePageArgs 默认 offset=0 limit=8", () => {
+  assert.deepEqual(normalizePageArgs({}), { offset: 0, limit: 8 });
+  assert.deepEqual(normalizePageArgs(), { offset: 0, limit: 8 });
+  assert.deepEqual(normalizePageArgs(undefined), { offset: 0, limit: 8 });
+  assert.equal(DEFAULT_LIMIT, 8);
+  assert.equal(MAX_LIMIT, 20);
 });
 
-test("normalizePageArgs 只接受整数 limit 并夹紧到 1–50", () => {
+test("normalizePageArgs 只接受整数 limit 并夹紧到 1–20", () => {
   assert.deepEqual(normalizePageArgs({ limit: 10 }), { offset: 0, limit: 10 });
   assert.deepEqual(normalizePageArgs({ limit: 0 }), { offset: 0, limit: 1 });
   assert.deepEqual(normalizePageArgs({ limit: -5 }), { offset: 0, limit: 1 });
-  assert.deepEqual(normalizePageArgs({ limit: 999 }), { offset: 0, limit: 50 });
-  assert.deepEqual(normalizePageArgs({ limit: 1.5 }), { offset: 0, limit: 30 }, "小数退回默认");
-  assert.deepEqual(normalizePageArgs({ limit: "10" }), { offset: 0, limit: 30 }, "字符串退回默认");
-  assert.deepEqual(normalizePageArgs({ limit: null }), { offset: 0, limit: 30 }, "null 退回默认");
-  assert.deepEqual(normalizePageArgs({ limit: NaN }), { offset: 0, limit: 30 }, "NaN 退回默认");
-  assert.deepEqual(normalizePageArgs({ limit: Number.POSITIVE_INFINITY }), { offset: 0, limit: 30 }, "Infinity 退回默认");
+  assert.deepEqual(normalizePageArgs({ limit: 999 }), { offset: 0, limit: 20 });
+  assert.deepEqual(normalizePageArgs({ limit: 1.5 }), { offset: 0, limit: 8 }, "小数退回默认");
+  assert.deepEqual(normalizePageArgs({ limit: "10" }), { offset: 0, limit: 8 }, "字符串退回默认");
+  assert.deepEqual(normalizePageArgs({ limit: null }), { offset: 0, limit: 8 }, "null 退回默认");
+  assert.deepEqual(normalizePageArgs({ limit: NaN }), { offset: 0, limit: 8 }, "NaN 退回默认");
+  assert.deepEqual(normalizePageArgs({ limit: Number.POSITIVE_INFINITY }), { offset: 0, limit: 8 }, "Infinity 退回默认");
 });
 
 test("normalizePageArgs offset 为非负整数，非法退回 0", () => {
-  assert.deepEqual(normalizePageArgs({ offset: 30 }), { offset: 30, limit: 30 });
-  assert.deepEqual(normalizePageArgs({ offset: 0 }), { offset: 0, limit: 30 });
-  assert.deepEqual(normalizePageArgs({ offset: -5 }), { offset: 0, limit: 30 }, "负数退回 0");
-  assert.deepEqual(normalizePageArgs({ offset: 2.5 }), { offset: 0, limit: 30 }, "小数退回 0");
-  assert.deepEqual(normalizePageArgs({ offset: "3" }), { offset: 0, limit: 30 }, "字符串退回 0");
-  assert.deepEqual(normalizePageArgs({ offset: null }), { offset: 0, limit: 30 }, "null 退回 0");
+  assert.deepEqual(normalizePageArgs({ offset: 30 }), { offset: 30, limit: 8 });
+  assert.deepEqual(normalizePageArgs({ offset: 0 }), { offset: 0, limit: 8 });
+  assert.deepEqual(normalizePageArgs({ offset: -5 }), { offset: 0, limit: 8 }, "负数退回 0");
+  assert.deepEqual(normalizePageArgs({ offset: 2.5 }), { offset: 0, limit: 8 }, "小数退回 0");
+  assert.deepEqual(normalizePageArgs({ offset: "3" }), { offset: 0, limit: 8 }, "字符串退回 0");
+  assert.deepEqual(normalizePageArgs({ offset: null }), { offset: 0, limit: 8 }, "null 退回 0");
 });
 
 // ============================================================

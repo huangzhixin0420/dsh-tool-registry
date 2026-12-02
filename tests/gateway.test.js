@@ -428,7 +428,7 @@ test("tool_search 末页 footer 带一句简短提醒，且不输出长篇规则
   const definition = ctx.tools.view(agent).visible.get("tool_search");
   const text = definition.output.render({}, result).map((block) => block.text ?? "").join("\n");
 
-  // 目录非空且默认 limit=30 → 这一页就是末页（nextOffset=null），应带短提醒。
+  // 目录非空且默认 limit=8 → 这一页就是末页（nextOffset=null），应带短提醒。
   assert.equal(result.nextOffset, null, "前置条件：应当是末页");
   assert.match(text, /only the tools you (need|will use)/i, "末页必须有「只激活需要的」短提醒");
   assert.match(text, /Activate/i, "末页提醒必须指明是激活动作");
