@@ -160,7 +160,7 @@ schema）为新增/变化工具生成中文 `cnSummary`/`cnKeywords` 与英文 `
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `query` | string（必填） | 空串、纯空白查询 = **浏览目录**（按名称稳定排序分页）；非空查询按语言分流：**含汉字**走名称/英文描述/参数 schema/内置工具中文词条/已生成中文元数据的确定性匹配；**不含汉字**走按词匹配（词形归一 + 相关性排序 + 参数 schema + 生成英文同义词，绝不读取中文字段，见「中英文检索的边界」） |
-| `limit` | number | 页大小，合法范围 **1–50**，默认 30；非整数退回默认值 |
+| `limit` | number | 页大小，合法范围 **1–20**，默认 8；非整数退回默认值。**命中多于页大小时优先细化查询，而不是翻页** |
 | `offset` | number | 页起点（非负整数，默认 0）；负数/非整数退回 0。用上一页返回的 `nextOffset` 翻页 |
 
 返回字段：
@@ -172,7 +172,13 @@ schema）为新增/变化工具生成中文 `cnSummary`/`cnKeywords` 与英文 `
 | `offset` | 本页起点 |
 | `nextOffset` | 下一页起点；末页/空命中显式为 `null`（键始终存在） |
 
-分页语义是**明确、有限的**：`limit` 统一夹紧到 1–50，不存在「配置夹 30 而单次调用无上限」的旧矛盾；空查询按目录顺序分页，想看全目录就翻页。
+分页语义是**明确、有限的**：`limit` 统一夹紧到 **1–20**，默认页 **8** 条；空查询按目录顺序分页，想看全目录就翻页。
+**命中多于页大小时优先细化查询，而不是翻页**——非空查询被截断时 footer 会追加一句
+`This result is truncated: refine the query with a more specific term; ...` 的提示。
+默认页从 30 收到 8 的实测依据：44 条真实工具目录快照平均每行约 129 字符，
+30 条正文约 3874 字符，8 条正文约 1033 字符（约 **-73%**；含 footer 的完整渲染
+实测约 3993 → 1392 字符/页，约 -65%）；典型查询命中 0–9 条，生产目录更大时
+会直接顶满旧默认页。
 
 非空查询无命中时，返回文本提示改用空查询浏览整个目录；**空查询分页越界**
 （offset 超过目录末尾）返回的文本不同——提示页面已越过目录末尾、应从第一页
@@ -684,6 +690,13 @@ profile 直接 import 开发目录，源码一保存就通过 HMR 作用于线�
 
 **版本纪律**：打包后不得再改包内文件。要改就改源码、升版本号（patch 递增）、重新
 `npm pack`，再重装 tarball——不允许在同版本号下替换已打包的内容。本次发布版本为
+**0.10.0**（`tool_search` 分页收紧：默认页 30 → **8**、上限 50 → **20**。44 条真实
+工具目录快照实测：每页上下文占用从约 3874 字符降到约 1033 字符（约 **-73%**）。
+非空查询被截断时 footer 追加「优先细化查询、确实要翻页再用 offset」的提示；空查询
+浏览文案不变；`limit` 参数描述改为按 `MAX_LIMIT` 动态拼接 `Page size (1-20, default 8)`
+并提示「命中比页大小多通常说明查询太宽」。`MAX_DESCRIPTION_LENGTH`（160）、
+`paginate`、`oneLineSummary` 均未改动）
+
 **0.9.1**（默认模型源改为官方分发仓 `dsh-onnx-models` 的 GitHub Release 整包，
 内网机器不再需要访问 hf-mirror；显式把「模型源」清空仍可回退 hf-mirror 逐文件）
 
@@ -1017,7 +1030,7 @@ realpath 守卫（环境断言，不是功能失败），本仓恒不满足该�
 | `tests/static-lexicon.test.js` | 14 | 静态词表边界：每条词条必须含汉字、词条不等于任何完整查询、只覆盖内置名、**键集与真实工具面双向一致（缺键/多键都变红）**、**原型链安全**、运行时纯净（无 fs/LLM/缓存/计时器/import）、动态工具不被误召、不改 description |
 | `tests/executor.test.js` | 8 | executor 自动检测：不接管已有 executor（debug）、链上无 executor 补 delegate（warn）、精确卸载、resume 恢复（含降级警告自身抛错不 reject） |
 | `tests/gateway.test.js` | 20 | 门控、激活时序、executor 安装顺序（源码断言 + 注册失败重试）、旧 YAML 残留字段忽略、准入撤除、**提示词契约（最小必要集 / 不预激活 / 不叠加重叠 / Bash 足够时仅 Bash / 末页短提醒）** |
-| `tests/integration.test.js` | 32 | 分页（limit 1–50/offset/nextOffset）、无协调器直装网关的完全本地检索（llm 抛错桩零调用、无缓存落盘）、**schema 独有能力（pdf/csv + 混合中文）走真实 `tool_search`**、**hits 形状/描述/激活执行不变**、泛词不刷目录、越界与无匹配提示区分、中文 query → tool_search → tool_activate → mock 执行、动态工具不被静态词表污染 |
+| `tests/integration.test.js` | 32 | 分页（limit 1–20、默认页 8/offset/nextOffset/截断 refine 提示）、无协调器直装网关的完全本地检索（llm 抛错桩零调用、无缓存落盘）、**schema 独有能力（pdf/csv + 混合中文）走真实 `tool_search`**、**hits 形状/描述/激活执行不变**、泛词不刷目录、越界与无匹配提示区分、中文 query → tool_search → tool_activate → mock 执行、动态工具不被静态词表污染 |
 | `tests/scope-conflict.test.js` | 17 | Agent 层工具与网关的作用域冲突：双向安装顺序、同名覆盖、反复 sync 幂等、准入刷新失败不 fail-open、安装失败完整回退、`sync(ctx)` 仅一份的防复发断言、manifest 死代码断言 |
 | `tests/own-admission.test.js` | 11 | 统一准入：own Team/MCP 检索激活执行、reserved/run_code、动态增删、同名覆盖、resume、双向安装（2 项）、dispose/HMR、旧 allow 含 reserved、PTC/executor 不接管、定制 core 版本（rc.3/rc.5 unified）与 realpath |
 | `tests/vector-config.test.js` | 15 | 向量配置解析（0.6.0 纯本地）：缺省即 512 本地预设/30s/空凭据、baseURL/model/timeout 归一、旧 local-bge-m3 原样兼容、旧云端配置回落 custom、volatile 解包、非法回落、`readConfig()` 键集不变、`Config` 默认值与旧 secret 字段隐藏保留 |

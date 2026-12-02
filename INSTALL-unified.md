@@ -1,7 +1,23 @@
-# dsh-tool-registry 0.9.1 安装
+# dsh-tool-registry 0.10.0 安装
 
 需要 Node.js >= 24.9、npm，以及一个隔离的 DSH profile。不要用旧 rc1 运行根，
 也不要先在生产 profile 验证。
+
+## 0.10.0 相对 0.9.1 的变化
+
+- **`tool_search` 分页收紧**：默认页 `DEFAULT_LIMIT` 30 → **8**，上限 `MAX_LIMIT`
+  50 → **20**。用仓库自带的 44 条真实工具目录快照实测，平均每行渲染约 129 字符，
+  旧默认满页 30 条正文约 **3874 字符**，新默认页 8 条约 **1033 字符/页**（正文口径，
+  约 **-73%**；含 footer 的完整渲染实测约 3993 → 1392 字符/页），典型查询命中 0–9 条
+  也不会再顶满一页。
+- **参数描述改为动态拼接**：`limit` 的描述现在是
+  `Page size (1-20, default 8). ... refine the query instead of paging.`，
+  避免文档与常量再次漂移。
+- **非空查询被截断时追加 refine 提示**：footer 保留原有 `N of M` 结构，只在
+  `nextOffset !== null` 且查询非空时追加
+  `This result is truncated: refine the query with a more specific term; ...`；
+  空查询（浏览目录）文案不变。
+- **未改动**：`MAX_DESCRIPTION_LENGTH`（仍 160）、`paginate`、`oneLineSummary`。
 
 ## 0.9.1 相对 0.9.0 的变化
 
@@ -37,10 +53,10 @@ mkdir -p "$HOME/Downloads/dsh-unified-0.9.1"
 cd "$HOME/Downloads/dsh-unified-0.9.1"
 
 curl -fLO https://github.com/huangzhixin0420/deepseek-harness/releases/download/dsh-tools-v0.2.2-rc.5.unified.1/dsh-tools-0.2.2-rc.5.unified.1.tgz
-curl -fLO https://github.com/huangzhixin0420/dsh-tool-registry/releases/download/v0.9.1/dsh-tool-registry-0.9.1.tgz
+curl -fLO https://github.com/huangzhixin0420/dsh-tool-registry/releases/download/v0.10.0/dsh-tool-registry-0.10.0.tgz
 
 printf '%s  %s\n' 'bcbcc79882b06b01fbd180a507dc613d2a50d95f3065bddf8dff6b01b487328b' 'dsh-tools-0.2.2-rc.5.unified.1.tgz' | shasum -a 256 -c -
-printf '%s  %s\n' 'ae03a3571b303ae07cf4239ae3dbb7ae0346df7f48f2a67a461dbda3e4520171' 'dsh-tool-registry-0.9.1.tgz' | shasum -a 256 -c -
+printf '%s  %s\n' 'ddfbb0572331f98fd08bfda7f4d7c44bc30206533924eee065a6f965f2770ca6' 'dsh-tool-registry-0.10.0.tgz' | shasum -a 256 -c -
 ```
 
 ## 准备完整 rc5 + unified.1 运行根
@@ -67,7 +83,7 @@ rc.5 运行时版本（`0.2.2-rc.5`）落在插件声明区间 `>=0.2.2-rc.3.uni
 ```bash
 PROFILE=lab
 "$DSH" plugin --profile "$PROFILE" add \
-  "$HOME/Downloads/dsh-unified-0.9.1/dsh-tool-registry-0.9.1.tgz"
+  "$HOME/Downloads/dsh-unified-0.9.1/dsh-tool-registry-0.10.0.tgz"
 ```
 
 在 `$DSH_HOME/profiles/lab/cordis.patch.yml`（未设置 `DSH_HOME` 时为
@@ -112,11 +128,11 @@ PROFILE=lab
 
 0.3.4 曾于 2026-11-18 以双语 schema 检索形态单独实装，与 main 上的 0.3.4 同号
 不同内容；0.3.5 起两条线合一。0.8.0 起的 `local-onnx` 后端与 0.9.0 的消歧层
-是同一条线的延续，请以 0.9.1 为准。
+是同一条线的延续，请以 0.10.0 为准。
 
 ## 源码
 
-- 插件：https://github.com/huangzhixin0420/dsh-tool-registry/tree/v0.9.1
+- 插件：https://github.com/huangzhixin0420/dsh-tool-registry/tree/v0.10.0
 - 模型分发仓：https://github.com/huangzhixin0420/dsh-onnx-models/releases/tag/v0.8.0
 - 定制 core：https://github.com/huangzhixin0420/deepseek-harness/tree/dsh-tools-v0.2.2-rc.5.unified.1
 
