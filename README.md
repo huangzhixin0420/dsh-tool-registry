@@ -381,8 +381,9 @@ this.clearTimeoutFn = function (id) { return timerHost.clearTimeout(id); };
 
 0.5.1 的修法：
 
-- 8 个行为字段（`enabled` / `autoMetadata` / `vectorSearch` / `vectorBaseURL` /
-  `vectorModel` / `vectorApiKey` / `vectorApiKeyEnv` / `vectorTimeoutMs`）**保持
+- 10 个行为字段（`enabled` / `autoMetadata` / `vectorSearch` / `vectorBackend` /
+  `vectorModelMirror` / `vectorBaseURL` / `vectorModel` / `vectorApiKey` /
+  `vectorApiKeyEnv` / `vectorTimeoutMs`）**保持
   `.volatile()`**——这是设置页可写的前置条件（DSH `dsh-settings` 对非 volatile
   路径直接抛 `Config field "..." is not volatile`，删掉会弄坏保存）。
 - 插件在 `apply()` 里监听 `loader/volatile-update`：只要变化的路径命中行为字段，
@@ -584,6 +585,8 @@ miss 时用同名最近变体的旧词表临时兜底（当前签名始终优先
     vectorPreset: "local-bge-small-zh"
     vectorBaseURL: "http://127.0.0.1:18888/v1"
     vectorModel: "bge-small-zh-v1.5"
+    # 模型源：空串 = 默认 HF 逐文件下载；填 http(s) 镜像根则整包 tar.gz（内网用）
+    vectorModelMirror: ""
     # vectorApiKeyEnv: ""    # 旧配置兼容字段：隐藏、默认空；本地服务不需要
     # vectorApiKey: "..."    # 旧配置兼容字段：隐藏、不读不写
     vectorTimeoutMs: 30000
@@ -597,6 +600,7 @@ miss 时用同名最近变体的旧词表临时兜底（当前签名始终优先
 | `vectorPreset` | `local-bge-small-zh` | 上次点选的本地模型卡片 id（`local-minilm-multilingual` / `local-bge-small-zh` / `local-bge-base-zh` / `local-bge-m3` / `custom`）。**只是提示字段**：后端仍以解析后的 `vectorBaseURL` / `vectorModel` 为准，手改字段后设置页显示「自定义」 |
 | `vectorBaseURL` | `http://127.0.0.1:18888/v1` | 本机 OpenAI 兼容 embeddings 端点基址；实际请求 `{vectorBaseURL}/embeddings`；只接受 `http(s)://` |
 | `vectorModel` | `bge-small-zh-v1.5` | 本地 embedding 模型名；同时是向量缓存的隔离键（换模型即整份重算） |
+| `vectorModelMirror` | 空串 | **模型源**（只影响 `vectorBackend=local-onnx` 的权重获取）：空串 = 按清单逐文件从 `https://hf-mirror.com` 下载（0.8.0 既有行为）；填 `http(s)` 镜像根（如 `https://github.com/<owner>/<repo>/releases/download/<tag>`）则改下整包 `<镜像根>/<presetId>.tar.gz`，解包后**仍逐文件核对清单 SHA-256**。非 http(s) 归一为空串。内网机器填这里 |
 | `vectorApiKey` | 未设置 | 旧配置兼容字段（`role('secret')`）：隐藏、默认空、不展示；本地无鉴权时不使用 |
 | `vectorApiKeyEnv` | 空串 | 旧配置兼容字段（`role('credential-ref')`）：隐藏、默认空；后端凭据解析保留但不触发 |
 | `vectorTimeoutMs` | `30000` | 单次向量请求超时（1–120000 毫秒）；超时即降级为关键词检索。高级区可改 |
@@ -613,11 +617,12 @@ miss 时用同名最近变体的旧词表临时兜底（当前签名始终优先
 兼容；旧云端 preset id（`openai-small` / `openai-large` / `jina-v3`）不再匹配
 预设，页面显示「自定义本地端点」，配置字段**不会被自动改写**。
 
-九个 schema 字段都带 `.volatile()`（设置页可写的前提）。0.5.1 起行为字段变化会让
+十个 schema 字段都带 `.volatile()`（设置页可写的前提）。0.5.1 起行为字段变化会让
 插件**自我重载**（dispose+apply，3080 PID 不变），`vectorPreset` 单独变化只更新
 展示；详见「配置热重载」。设置页（主设置 → 工具检索）的可见编辑面是七个字段
 （`enabled` / `autoMetadata` / `vectorSearch` / `vectorPreset` / `vectorBaseURL` /
-`vectorModel` / `vectorTimeoutMs`），同属一张 SettingsFormModel，单次提交完整快照
+`vectorModel` / `vectorTimeoutMs`，`vectorBackend=local-onnx` 时高级区另有
+`vectorModelMirror`），同属一张 SettingsFormModel，单次提交完整快照
 （单批 mutate + baseline revision 乐观锁），开关与选卡都不会自动提交。
 `vectorApiKeyEnv` 仍在表单里但**不渲染**，仅用于兼容旧 patch；`vectorApiKey` 不读
 不写。页面不再有 API Key/凭据引用输入，`package.json` 的 `dsh.client.inject`

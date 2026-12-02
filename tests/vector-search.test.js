@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { EmbeddingError } from "../lib/embeddings.js";
-import { VectorStore, vectorSignature } from "../lib/vector-index.js";
+import { VectorStore, vectorSignature, vectorDocument } from "../lib/vector-index.js";
 import {
   CIRCUIT_COOLDOWN_MS,
   FUSION_RRF_K,
@@ -172,7 +172,7 @@ test("索引增量：只 embedding 缺失/签名变化的工具，重复搜索�
   coordinator.retain(entries);
   await coordinator.idle();
   assert.equal(client.calls.length, 1, "两个工具在同一批里只发一次请求");
-  assert.deepEqual(client.calls[0], ["read\nread tool", "grep\ngrep tool"]);
+  assert.deepEqual(client.calls[0], [vectorDocument(entries[0]), vectorDocument(entries[1])]);
   assert.equal(store.size(), 2);
 
   coordinator.retain(entries);
@@ -184,14 +184,14 @@ test("索引增量：只 embedding 缺失/签名变化的工具，重复搜索�
   coordinator.retain(extended);
   await coordinator.idle();
   assert.equal(client.calls.length, 2);
-  assert.deepEqual(client.calls[1], ["write\nwrite tool"]);
+  assert.deepEqual(client.calls[1], [vectorDocument(extended[2])]);
 
   // 描述变化：签名变化 → 重算该工具。
   const changed = extended.map((entry) => (entry.name === "read" ? { ...entry, description: "read files v2" } : entry));
   coordinator.retain(changed);
   await coordinator.idle();
   assert.equal(client.calls.length, 3);
-  assert.deepEqual(client.calls[2], ["read\nread files v2"]);
+  assert.deepEqual(client.calls[2], [vectorDocument(changed[0])]);
   coordinator.dispose();
   cleanup();
 });
@@ -255,7 +255,7 @@ test("索引尚未就绪：返回 index-empty，不发查询请求，后台继�
   // 第一次搜索：索引为空 → 只排后台索引，不取查询向量。
   const result = await coordinator.search(entries, "read file");
   assert.equal(result.status, "index-empty");
-  assert.deepEqual(client.calls, [["read\nread tool"]], "只有索引批次的请求");
+  assert.deepEqual(client.calls, [[vectorDocument(entries[0])]], "只有索引批次的请求");
   await coordinator.idle();
   const second = await coordinator.search(entries, "read file");
   assert.equal(second.status, "ok");

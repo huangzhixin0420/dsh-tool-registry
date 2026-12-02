@@ -66,11 +66,13 @@ test("0.5.0 事故复现：真实 Loader 对 volatile-only 配置变化不 dispo
   await ctx.fiber.dispose();
 });
 
-test("行为字段清单：8 个字段，vectorPreset 是纯 UI 状态不在其中", () => {
+test("行为字段清单：10 个字段，vectorPreset 是纯 UI 状态不在其中", () => {
   assert.deepEqual([...BEHAVIOR_FIELDS], [
     "enabled",
     "autoMetadata",
     "vectorSearch",
+    "vectorBackend",
+    "vectorModelMirror",
     "vectorBaseURL",
     "vectorModel",
     "vectorApiKey",
@@ -78,6 +80,8 @@ test("行为字段清单：8 个字段，vectorPreset 是纯 UI 状态不在其�
     "vectorTimeoutMs",
   ]);
   assert.equal(BEHAVIOR_FIELDS.includes("vectorPreset"), false);
+  // 换模型源必须重建 runtime：下载器在构造时就固化了源，运行时改字段不会生效。
+  assert.equal(BEHAVIOR_FIELDS.includes("vectorModelMirror"), true);
 });
 
 test("touchesBehaviorFields 只认行为字段路径（含嵌套/非法输入边界）", () => {

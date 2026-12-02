@@ -129,10 +129,17 @@ import { VectorStore } from "./lib/vector-index.js";
 import { VectorSearchCoordinator, fuseVectorCandidates } from "./lib/vector-search.js";
 import { ModelDownloadManager } from "./lib/model-downloader.js";
 import { registerModelApi } from "./lib/model-api.js";
+import { LocalOnnxBackend } from "./lib/onnx/backend.js";
+import { registerOnnxModelApi } from "./lib/onnx/model-api.js";
+import { ONNX_MODEL_SPECS, resolveOnnxModelRoot } from "./lib/onnx/model-manifest.js";
+import { createMirrorSource } from "./lib/onnx/mirror-source.js";
+import { PINNED_TRANSFORMERS_VERSION, RuntimeInstaller } from "./lib/onnx/runtime-installer.js";
+import { createLocalValidator } from "./lib/onnx/local-validate.js";
 import {
   DEFAULT_VECTOR_BASE_URL,
   DEFAULT_VECTOR_MODEL,
   DEFAULT_VECTOR_TIMEOUT_MS,
+  VECTOR_BACKEND_LOCAL_ONNX,
   isVectorConfigured,
   readVectorConfig,
 } from "./lib/vector-config.js";
@@ -288,6 +295,50 @@ function createVectorRuntime(ctx, settings) {
 }
 
 /**
+ * 构造本地 ONNX 向量运行时（自包含推理路线）。
+ *
+ * 与 `createVectorRuntime` 的差别只在**向量从哪来**：
+ * - HTTP 路线：`EmbeddingClient` 向 `{vectorBaseURL}/embeddings` 发请求；
+ * - ONNX 路线：`LocalOnnxBackend` 在插件自己的子进程里跑 transformers.js，
+ *   **不发起任何 HTTP 请求**，也不依赖外部进程、端口或 Python 环境。
+ *
+ * 缓存隔离键用后端给的**复合键** `local-onnx:<模型名>`——同一模型名在两条路线下
+ * 分词不同（英文 `▁` 前缀标记之差），向量不在同一语义空间（实测余弦仅 0.94），
+ * 复合键保证切换后端时缓存整体作废重建。
+ *
+ * @param {object} ctx - root 插件上下文。
+ * @param {{model: string}} settings - 规范化后的向量配置。
+ * @returns {{store: VectorStore, coordinator: VectorSearchCoordinator} | undefined} 运行时就绪则返回。
+ */
+function createLocalOnnxRuntime(ctx, settings) {
+  try {
+    const file = dshHomePath("storages", "tool-registry", "tool-vectors.json");
+    const backend = new LocalOnnxBackend({
+      dataDir: dshHomePath("storages", "tool-registry"),
+      model: settings.model,
+      logger: ctx.logger,
+      ...(settings.modelMirror === undefined ? {} : { mirrorBase: settings.modelMirror }),
+    });
+    // 缓存键用复合键（后端:模型名），跨后端不复用错空间的向量。
+    const store = new VectorStore({ file, model: backend.model, logger: ctx.logger });
+    try {
+      store.load();
+    } catch (error) {
+      ctx.logger?.warn?.(
+        `dsh-tool-registry: 向量索引初始化失败，按空索引继续：${error?.message ?? String(error)}`,
+      );
+    }
+    const coordinator = new VectorSearchCoordinator({ store, client: backend, logger: ctx.logger });
+    return { store, coordinator };
+  } catch (error) {
+    ctx.logger?.warn?.(
+      `dsh-tool-registry: 本地 ONNX 向量检索初始化失败，已降级为关键词检索：${error?.message ?? String(error)}`,
+    );
+    return undefined;
+  }
+}
+
+/**
  * 取本次查询的向量候选并融合；任何异常都回退关键词结果。
  *
  * 这是 `tool_search` 与向量协调器之间唯一的接缝：协调器返回空候选（未配置、
@@ -339,6 +390,8 @@ export const BEHAVIOR_FIELDS = Object.freeze([
   "enabled",
   "autoMetadata",
   "vectorSearch",
+  "vectorBackend",
+  "vectorModelMirror",
   "vectorBaseURL",
   "vectorModel",
   "vectorApiKey",
@@ -359,6 +412,18 @@ export const Config = z.object({
   /** 是否启用向量检索；**默认关闭**。关闭时插件完全不解析向量存储路径、
    * 不构造向量客户端、不发起任何 embedding 请求，检索行为与旧版本逐字相同。 */
   vectorSearch: z.boolean().default(false).volatile(),
+  /** 向量后端：`http` 走 OpenAI 兼容端点（需外部服务在跑），
+   * `local-onnx` 用插件自带的 ONNX 推理（**不依赖任何外部服务、端口或进程**，
+   * 跨系统通用）。默认 `http`——既有部署正在用 HTTP 路线，改默认值等于
+   * 让升级即行为变更；`local-onnx` 由用户在设置页显式选择。 */
+  vectorBackend: z.union([z.const("http"), z.const("local-onnx")]).default("http").volatile(),
+  /** 模型源（只影响 ONNX 路线的**权重获取**，不影响检索请求）：空串 = 不启用，
+   * 按清单逐文件从 `https://hf-mirror.com` 下载（0.8.0 既有行为，逐字不变）；
+   * 填 `http(s)` 绝对地址（镜像根，如 GitHub Release 的
+   * `https://github.com/<owner>/<repo>/releases/download/<tag>`）则改下整包
+   * `<镜像根>/<presetId>.tar.gz`，解包后仍逐文件核对清单 SHA-256。
+   * 非 http(s) 地址一律归一为空串（回落默认源）。 */
+  vectorModelMirror: z.string().default("").volatile(),
   /** 本机 OpenAI 兼容 embeddings 服务基址；0.6.0 默认 18888 本地服务，
    * 实际请求 `{vectorBaseURL}/embeddings`。服务必须按 `model` 路由到本地模型。 */
   vectorBaseURL: z.string().default(DEFAULT_VECTOR_BASE_URL).volatile(),
@@ -784,13 +849,20 @@ export function apply(ctx, config) {
   // 向量检索独立开关：默认 false。关闭时这里连 readVectorConfig 之后的路径解析
   // 都不做——不读配置里的端点、不碰向量缓存文件、不构造客户端，因此零请求。
   const vectorSettings = readVectorConfig(config);
+  // 后端分流：`local-onnx` 走插件自带的 ONNX 推理（不依赖外部服务、端口或进程），
+  // `http` 走 OpenAI 兼容端点。两者共用同一套向量缓存与检索逻辑。
+  const useLocalOnnx = vectorSettings.backend === VECTOR_BACKEND_LOCAL_ONNX;
   const vectorRuntime = vectorSettings.vectorSearch && isVectorConfigured(vectorSettings)
-    ? createVectorRuntime(ctx, vectorSettings)
+    ? (useLocalOnnx
+      ? createLocalOnnxRuntime(ctx, vectorSettings)
+      : createVectorRuntime(ctx, vectorSettings))
     : undefined;
-  // 已开启但端点/模型没配全：明确告警一次（可观测），检索保持关键词路径。
+  // 已开启但配置不全：明确告警一次（可观测），检索保持关键词路径。
   if (vectorSettings.vectorSearch && !isVectorConfigured(vectorSettings)) {
     ctx.logger?.warn?.(
-      "dsh-tool-registry: 已开启向量检索但未配置 vectorBaseURL / vectorModel，保持关键词检索（不发起向量请求）",
+      useLocalOnnx
+        ? "dsh-tool-registry: 已开启本地 ONNX 向量检索但未配置 vectorModel，保持关键词检索（不发起推理）"
+        : "dsh-tool-registry: 已开启向量检索但未配置 vectorBaseURL / vectorModel，保持关键词检索（不发起向量请求）",
     );
   }
   const vectorCoordinator = vectorRuntime?.coordinator;
@@ -814,6 +886,59 @@ export function apply(ctx, config) {
   }
   ctx.effect(() => registerModelApi({ webServer, connection, manager: modelManager, logger: ctx.logger }), "tool-registry: 模型下载 API");
   ctx.effect(() => () => modelManager.dispose(), "tool-registry: 模型下载任务释放");
+
+  // 0.8.0 本地 ONNX 模型 API：与上面的 HTTP 路线**完全独立**——
+  // 权重格式不同（ONNX vs PyTorch）、目录不同（onnx-<名> vs <名>）、
+  // 就绪判定也不同（还要看 transformers 运行时在不在）。
+  //
+  // **只在 `vectorBackend=local-onnx` 时才装配**：否则会白白解析 home 路径与
+  // 模型根目录，破坏「未启用本地向量路线时零路径访问」的契约。
+  if (useLocalOnnx) {
+    const onnxInstaller = new RuntimeInstaller(
+      dshHomePath("storages", "tool-registry"),
+      PINNED_TRANSFORMERS_VERSION,
+      { logger: ctx.logger },
+    );
+    const onnxModelRoot = resolveOnnxModelRoot();
+    const onnxManager = new ModelDownloadManager({
+      logger: ctx.logger,
+      specs: ONNX_MODEL_SPECS,
+      root: onnxModelRoot,
+      // 设置页的「下载并启用」与运行时的按需下载必须用同一个源，否则会出现
+      // 「页面显示已装好、检索却说没装」的错觉。
+      ...(vectorSettings.modelMirror === undefined || vectorSettings.modelMirror.length === 0
+        ? {}
+        : { mirror: createMirrorSource({ base: vectorSettings.modelMirror }) }),
+      // **本地维度自检**：默认实现会请求 `{vectorBaseURL}/embeddings`，而 ONNX
+      // 路线没有外部端点——走默认必然失败（「当前没有配置 vectorBaseURL」），
+      // 并把已经装好的模型误判成 `failed`。必须注入本地直载自检。
+      // 与 lib/onnx/runtime.js 的下载器共用同一份实现，避免两处漂移。
+      validate: createLocalValidator({
+        runtimeDir: onnxInstaller.runtimeDir,
+        modelRoot: onnxModelRoot,
+        logger: ctx.logger,
+      }),
+    });
+    ctx.effect(
+      () => registerOnnxModelApi({
+        webServer,
+        connection,
+        manager: onnxManager,
+        installer: onnxInstaller,
+        logger: ctx.logger,
+        // validate 端点做**真实推理自检**（加载权重跑一次、核对输出维度），
+        // 不只是查文件在不在——权重截断/外部权重缺一半/运行时不对都只有
+        // 真跑一次才暴露。已有成功结果会复用，不重复加载。
+        validateLocally: createLocalValidator({
+          runtimeDir: onnxInstaller.runtimeDir,
+          modelRoot: onnxModelRoot,
+          logger: ctx.logger,
+        }),
+      }),
+      "tool-registry: ONNX 模型 API",
+    );
+    ctx.effect(() => () => onnxManager.dispose(), "tool-registry: ONNX 模型下载任务释放");
+  }
 
   /** 本实例装过网关的 Agent；WeakMap 不可遍历，卸载要靠它。 */
   const installed = new Set();
@@ -1024,11 +1149,14 @@ export {
   DEFAULT_VECTOR_API_KEY_ENV,
   DEFAULT_VECTOR_BASE_URL,
   DEFAULT_VECTOR_MODEL,
+  DEFAULT_VECTOR_MODEL_MIRROR,
   DEFAULT_VECTOR_TIMEOUT_MS,
   defaultVectorConfig,
   isVectorConfigured,
+  normalizeMirrorBase,
   readVectorConfig,
 } from "./lib/vector-config.js";
+export { assertSafeMemberPath, createMirrorSource, unpackMirrorArchive } from "./lib/onnx/mirror-source.js";
 export {
   CUSTOM_PRESET_ID,
   DEFAULT_VECTOR_PRESET,
