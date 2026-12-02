@@ -138,6 +138,7 @@ import { createLocalValidator } from "./lib/onnx/local-validate.js";
 import {
   DEFAULT_VECTOR_BASE_URL,
   DEFAULT_VECTOR_MODEL,
+  DEFAULT_VECTOR_MODEL_MIRROR,
   DEFAULT_VECTOR_TIMEOUT_MS,
   VECTOR_BACKEND_LOCAL_ONNX,
   isVectorConfigured,
@@ -417,13 +418,12 @@ export const Config = z.object({
    * 跨系统通用）。默认 `http`——既有部署正在用 HTTP 路线，改默认值等于
    * 让升级即行为变更；`local-onnx` 由用户在设置页显式选择。 */
   vectorBackend: z.union([z.const("http"), z.const("local-onnx")]).default("http").volatile(),
-  /** 模型源（只影响 ONNX 路线的**权重获取**，不影响检索请求）：空串 = 不启用，
-   * 按清单逐文件从 `https://hf-mirror.com` 下载（0.8.0 既有行为，逐字不变）；
-   * 填 `http(s)` 绝对地址（镜像根，如 GitHub Release 的
-   * `https://github.com/<owner>/<repo>/releases/download/<tag>`）则改下整包
-   * `<镜像根>/<presetId>.tar.gz`，解包后仍逐文件核对清单 SHA-256。
-   * 非 http(s) 地址一律归一为空串（回落默认源）。 */
-  vectorModelMirror: z.string().default("").volatile(),
+  /** 模型源（只影响 ONNX 路线的**权重获取**，不影响检索请求）：
+   * 缺省 = 官方分发仓（GitHub Release 整包，内网可达）；
+   * 显式空串 = 不要镜像源，按清单逐文件从 `https://hf-mirror.com` 下载；
+   * 填 `http(s)` 绝对地址则改从 `<镜像根>/<presetId>.tar.gz` 下整包，
+   * 解包后仍逐文件核对清单 SHA-256。非 http(s) 地址一律归一为空串。 */
+  vectorModelMirror: z.string().default(DEFAULT_VECTOR_MODEL_MIRROR).volatile(),
   /** 本机 OpenAI 兼容 embeddings 服务基址；0.6.0 默认 18888 本地服务，
    * 实际请求 `{vectorBaseURL}/embeddings`。服务必须按 `model` 路由到本地模型。 */
   vectorBaseURL: z.string().default(DEFAULT_VECTOR_BASE_URL).volatile(),

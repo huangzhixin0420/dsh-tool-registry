@@ -1246,7 +1246,7 @@ test("0.7.2 严格 Window timers：下载中 dispose 清理轮询 timer，不抛
 
 // ---- 0.8.0 模型源（镜像地址） ----
 
-test("ONNX 后端高级区有镜像地址输入框：留空 = 默认 HF 源，编辑写 vectorModelMirror", async () => {
+test("ONNX 后端高级区有镜像地址输入框：缺省 = 官方仓，清空 = 回退 HF", async () => {
   const harness = loadControllerHarness({
     vectorSearch: true,
     vectorBackend: "local-onnx",
@@ -1263,8 +1263,8 @@ test("ONNX 后端高级区有镜像地址输入框：留空 = 默认 HF 源，�
   const input = inputs[0];
   assert.equal(input.props.value, "https://github.com/huangzhixin0420/dsh-onnx-models/releases/download/v0.8.0");
   assert.equal(input.props.disabled, false);
-  // 留空说明必须写在界面上，否则用户不知道空串等价于「走默认源」。
-  const hints = collect(tree, (node) => typeof node.props?.children === "string" && node.props.children.includes("留空 = 默认源"));
+  // 清空语义必须写在界面上，否则用户不知道空串 = 回退 hf-mirror 逐文件。
+  const hints = collect(tree, (node) => typeof node.props?.children === "string" && node.props.children.includes("清空 = 回退 hf-mirror"));
   assert.equal(hints.length, 1);
 
   controller.inject().editVectorField("vectorModelMirror", "  https://mirror.test/onnx/  ");

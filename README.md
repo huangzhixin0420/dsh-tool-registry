@@ -642,7 +642,7 @@ miss 时用同名最近变体的旧词表临时兜底（当前签名始终优先
 | `vectorPreset` | `local-bge-small-zh` | 上次点选的本地模型卡片 id（`local-minilm-multilingual` / `local-bge-small-zh` / `local-bge-base-zh` / `local-bge-m3` / `custom`）。**只是提示字段**：后端仍以解析后的 `vectorBaseURL` / `vectorModel` 为准，手改字段后设置页显示「自定义」 |
 | `vectorBaseURL` | `http://127.0.0.1:18888/v1` | 本机 OpenAI 兼容 embeddings 端点基址；实际请求 `{vectorBaseURL}/embeddings`；只接受 `http(s)://` |
 | `vectorModel` | `bge-small-zh-v1.5` | 本地 embedding 模型名；同时是向量缓存的隔离键（换模型即整份重算） |
-| `vectorModelMirror` | 空串 | **模型源**（只影响 `vectorBackend=local-onnx` 的权重获取）：空串 = 按清单逐文件从 `https://hf-mirror.com` 下载（0.8.0 既有行为）；填 `http(s)` 镜像根（如 `https://github.com/<owner>/<repo>/releases/download/<tag>`）则改下整包 `<镜像根>/<presetId>.tar.gz`，解包后**仍逐文件核对清单 SHA-256**。非 http(s) 归一为空串。内网机器填这里 |
+| `vectorModelMirror` | 官方分发仓 | **模型源**（只影响 `vectorBackend=local-onnx` 的权重获取）：缺省 = 官方分发仓 `https://github.com/huangzhixin0420/dsh-onnx-models/releases/download/v0.8.0`，下整包 `<镜像根>/<presetId>.tar.gz`，解包后**仍逐文件核对清单 SHA-256**（内网机器走这条）；**显式空串 = 回退 hf-mirror 逐文件下载**（旧行为逃生通道）；填其他 `http(s)` 镜像根则改用它。非 http(s) 归一为空串 |
 | `vectorApiKey` | 未设置 | 旧配置兼容字段（`role('secret')`）：隐藏、默认空、不展示；本地无鉴权时不使用 |
 | `vectorApiKeyEnv` | 空串 | 旧配置兼容字段（`role('credential-ref')`）：隐藏、默认空；后端凭据解析保留但不触发 |
 | `vectorTimeoutMs` | `30000` | 单次向量请求超时（1–120000 毫秒）；超时即降级为关键词检索。高级区可改 |

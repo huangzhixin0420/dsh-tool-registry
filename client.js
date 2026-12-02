@@ -29,8 +29,8 @@
 //   autoMetadata: boolean     —— 自动双语词表；默认 true
 //   vectorSearch: boolean     —— 向量检索开关；默认 false（零向量请求）
 //   vectorBackend: string     —— "http"（默认）或 "local-onnx"（插件自带推理）
-//   vectorModelMirror: string —— 模型源（只对 ONNX 路线生效）：空串 = 默认 HF 逐文件
-//                                下载；填 http(s) 镜像根则改下整包 <presetId>.tar.gz
+//   vectorModelMirror: string —— 模型源（只对 ONNX 路线生效）：缺省 = 官方分发仓
+//                                整包；空串 = HF 逐文件；填 http(s) 镜像根则下整包
 //   vectorPreset: string      —— 上次点选的模型卡片 id（展示/兼容提示，非第二真相）
 //   vectorBaseURL: string     —— 本机 OpenAI 兼容 embeddings 端点基址
 //   vectorModel: string       —— embedding 模型名（同时是向量缓存隔离键）
@@ -54,6 +54,8 @@
   var DEFAULT_VECTOR_MODEL = "bge-small-zh-v1.5";
   var DEFAULT_VECTOR_TIMEOUT_MS = 30000;
   var DEFAULT_VECTOR_PRESET = "local-bge-small-zh";
+  /** 与服务端 OFFICIAL_MODEL_MIRROR 逐字一致的官方分发仓地址（占位与说明用）。 */
+  var DEFAULT_VECTOR_MODEL_MIRROR = "https://github.com/huangzhixin0420/dsh-onnx-models/releases/download/v0.8.0";
 
   /** 向量后端：与服务端 lib/vector-config.js 的两个常量逐字一致。 */
   var VECTOR_BACKEND_HTTP = "http";
@@ -1467,7 +1469,7 @@
                     className: "tr-input tr-mono",
                     type: "text",
                     value: state.vectorModelMirror,
-                    placeholder: "https://github.com/o/r/releases/download/v0.8.0",
+                    placeholder: DEFAULT_VECTOR_MODEL_MIRROR,
                     disabled: formDisabled,
                     spellCheck: false,
                     autoComplete: "off",
@@ -1476,7 +1478,7 @@
                   }),
                   jsx("div", {
                     className: "tr-hint",
-                    children: "留空 = 默认源（hf-mirror.com 逐文件下载）；填镜像根地址则改下整包「模型 id.tar.gz」，解包后仍逐文件校验 SHA-256。内网机器填这里。"
+                    children: "缺省 = 官方分发仓（整包「模型 id.tar.gz」，解包后仍逐文件校验 SHA-256）；清空 = 回退 hf-mirror 逐文件下载。"
                   })
                 ]
               }, "mirror") : null,
@@ -1767,6 +1769,7 @@
         DEFAULT_VECTOR_BASE_URL: DEFAULT_VECTOR_BASE_URL,
         DEFAULT_VECTOR_MODEL: DEFAULT_VECTOR_MODEL,
         DEFAULT_VECTOR_PRESET: DEFAULT_VECTOR_PRESET,
+        DEFAULT_VECTOR_MODEL_MIRROR: DEFAULT_VECTOR_MODEL_MIRROR,
         DEFAULT_VECTOR_TIMEOUT_MS: DEFAULT_VECTOR_TIMEOUT_MS,
         MODEL_API: MODEL_API,
         ONNX_MODEL_API: ONNX_MODEL_API,

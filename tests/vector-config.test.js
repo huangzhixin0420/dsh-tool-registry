@@ -14,6 +14,7 @@ import {
   DEFAULT_VECTOR_MODEL,
   DEFAULT_VECTOR_TIMEOUT_MS,
   MAX_VECTOR_TIMEOUT_MS,
+  OFFICIAL_MODEL_MIRROR,
   defaultVectorConfig,
   isVectorConfigured,
   normalizeMirrorBase,
@@ -25,8 +26,8 @@ const LOCAL_URL = "http://127.0.0.1:18888/v1";
 const LOCAL_DEFAULTS = {
   vectorSearch: false,
   backend: "http",
-  // 模型源默认空串 = 不启用镜像，走既有 HF 逐文件下载（升级不改行为）。
-  modelMirror: "",
+  // 模型源默认 = 官方分发仓（内网可达）；显式空串才是回退 HF 逐文件。
+  modelMirror: OFFICIAL_MODEL_MIRROR,
   baseURL: LOCAL_URL,
   model: "bge-small-zh-v1.5",
   apiKey: "",
@@ -137,7 +138,7 @@ test("解包字段级 volatile 引用与整份配置的顶层 volatile", () => {
   assert.deepEqual(readVectorConfig(fieldLevel), {
     vectorSearch: true,
     backend: "http",
-    modelMirror: "",
+    modelMirror: OFFICIAL_MODEL_MIRROR,
     baseURL: LOCAL_URL,
     model: "bge-m3",
     apiKey: "sk-x",
@@ -234,24 +235,32 @@ test("isVectorConfigured 只看 baseURL 与 model（本地无密钥）", () => {
 
 // ---- 模型源（镜像） ----
 
-test("vectorModelMirror：默认空串，非 http(s) 绝对地址一律归一为空串", () => {
-  assert.equal(readVectorConfig({}).modelMirror, "", "默认不启用镜像源");
-  assert.equal(readVectorConfig(undefined).modelMirror, "");
+test("vectorModelMirror：默认官方分发仓；显式空串才是回退 hf-mirror", () => {
+  assert.equal(readVectorConfig({}).modelMirror, OFFICIAL_MODEL_MIRROR, "缺省 = 官方分发仓");
+  assert.equal(readVectorConfig(undefined).modelMirror, OFFICIAL_MODEL_MIRROR);
+  // 逃生通道：显式空串必须保持空串（= 不启用镜像源 = 逐文件走 hf-mirror）。
+  assert.equal(readVectorConfig({ vectorModelMirror: "" }).modelMirror, "", "显式空串不回落到默认");
+  assert.equal(readVectorConfig({ vectorModelMirror: "   " }).modelMirror, "");
   assert.equal(
     readVectorConfig({ vectorModelMirror: " https://github.com/o/r/releases/download/v0.8.0/ " }).modelMirror,
     "https://github.com/o/r/releases/download/v0.8.0",
     "去首尾空白与尾部斜杠",
   );
   assert.equal(readVectorConfig({ vectorModelMirror: "http://10.0.0.2:8080/models" }).modelMirror, "http://10.0.0.2:8080/models");
-  for (const bad of ["", "   ", "ftp://x/y", "example.test/x", "/var/models", "file:///tmp/x", 123, null]) {
-    assert.equal(readVectorConfig({ vectorModelMirror: bad }).modelMirror, "", `应归一为空串：${String(bad)}`);
+  for (const bad of ["ftp://x/y", "example.test/x", "/var/models", "file:///tmp/x"]) {
+    assert.equal(readVectorConfig({ vectorModelMirror: bad }).modelMirror, "", `非 http(s) 字符串应归一为空串：${bad}`);
+  }
+  // 非字符串（类型写错）算「没填」而不是「显式清空」：回落默认官方仓，
+  // 内网机器上宁可走错的默认源，也不要静默退到不可达的 hf-mirror。
+  for (const bad of [123, null, true]) {
+    assert.equal(readVectorConfig({ vectorModelMirror: bad }).modelMirror, OFFICIAL_MODEL_MIRROR, `非字符串回落默认：${String(bad)}`);
   }
 });
 
 test("vectorModelMirror 解包 volatile 引用；引用抛错时归空串（绝不抛给 apply）", () => {
   assert.equal(readVectorConfig({ vectorModelMirror: { get: () => "https://m.test/v1" } }).modelMirror, "https://m.test/v1");
   const breaking = { get: () => { throw new Error("boom"); } };
-  assert.equal(readVectorConfig({ vectorModelMirror: breaking }).modelMirror, "");
+  assert.equal(readVectorConfig({ vectorModelMirror: breaking }).modelMirror, OFFICIAL_MODEL_MIRROR, "取值失败回落默认");
   // 整个配置的 volatile 引用仍然只在顶层解一次。
   assert.equal(
     readVectorConfig({ get: () => ({ vectorModelMirror: "https://m.test/v2" }) }).modelMirror,
@@ -259,13 +268,17 @@ test("vectorModelMirror 解包 volatile 引用；引用抛错时归空串（绝�
   );
 });
 
-test("normalizeMirrorBase 与服务端 schema 默认值一致（默认不启用镜像源）", () => {
+test("normalizeMirrorBase 与服务端 schema 默认值一致", () => {
   assert.equal(normalizeMirrorBase("https://m.test/v1/"), "https://m.test/v1");
   assert.equal(normalizeMirrorBase("  "), "");
   assert.equal(normalizeMirrorBase(null), "");
   const resolved = Config({});
   const field = resolved.vectorModelMirror;
-  assert.equal(field && typeof field.get === "function" ? field.get() : field, "");
+  assert.equal(field && typeof field.get === "function" ? field.get() : field, OFFICIAL_MODEL_MIRROR);
   assert.equal(Config.dict.vectorModelMirror?.meta?.volatile, true, "改镜像源要能触发 runtime 重建");
-  assert.equal(readVectorConfig(resolved).modelMirror, "");
+  assert.equal(readVectorConfig(resolved).modelMirror, OFFICIAL_MODEL_MIRROR);
+  // 显式空串在 schema 层也要原样保留，不能被 default 吃掉。
+  const cleared = Config({ vectorModelMirror: "" });
+  const clearedField = cleared.vectorModelMirror;
+  assert.equal(clearedField && typeof clearedField.get === "function" ? clearedField.get() : clearedField, "");
 });
