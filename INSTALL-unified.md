@@ -1,7 +1,14 @@
-# dsh-tool-registry 0.9.0 安装
+# dsh-tool-registry 0.9.1 安装
 
 需要 Node.js >= 24.9、npm，以及一个隔离的 DSH profile。不要用旧 rc1 运行根，
 也不要先在生产 profile 验证。
+
+## 0.9.1 相对 0.9.0 的变化
+
+- **默认模型源改为官方分发仓**（`https://github.com/huangzhixin0420/dsh-onnx-models/releases/download/v0.8.0`）：
+  内网机器访问不到 hf-mirror.com / huggingface.co，按旧默认值装不上 ONNX 权重。
+  整包 tar.gz 下载，解包后仍逐文件核对清单 SHA-256；**显式把设置页「模型源」清空
+  仍然回退 hf-mirror 逐文件下载**（逃生通道保留）。
 
 ## 0.9.0 相对 0.8.x 的变化
 
@@ -26,14 +33,14 @@
 ## 下载并校验发布产物
 
 ```bash
-mkdir -p "$HOME/Downloads/dsh-unified-0.9.0"
-cd "$HOME/Downloads/dsh-unified-0.9.0"
+mkdir -p "$HOME/Downloads/dsh-unified-0.9.1"
+cd "$HOME/Downloads/dsh-unified-0.9.1"
 
 curl -fLO https://github.com/huangzhixin0420/deepseek-harness/releases/download/dsh-tools-v0.2.2-rc.5.unified.1/dsh-tools-0.2.2-rc.5.unified.1.tgz
-curl -fLO https://github.com/huangzhixin0420/dsh-tool-registry/releases/download/v0.9.0/dsh-tool-registry-0.9.0.tgz
+curl -fLO https://github.com/huangzhixin0420/dsh-tool-registry/releases/download/v0.9.1/dsh-tool-registry-0.9.1.tgz
 
 printf '%s  %s\n' 'bcbcc79882b06b01fbd180a507dc613d2a50d95f3065bddf8dff6b01b487328b' 'dsh-tools-0.2.2-rc.5.unified.1.tgz' | shasum -a 256 -c -
-printf '%s  %s\n' '592aa87c3ec09ecc0127a87e8c0267fed15ea0e3c45a55a9f344a1776333a3b2' 'dsh-tool-registry-0.9.0.tgz' | shasum -a 256 -c -
+printf '%s  %s\n' 'ae03a3571b303ae07cf4239ae3dbb7ae0346df7f48f2a67a461dbda3e4520171' 'dsh-tool-registry-0.9.1.tgz' | shasum -a 256 -c -
 ```
 
 ## 准备完整 rc5 + unified.1 运行根
@@ -41,7 +48,7 @@ printf '%s  %s\n' '592aa87c3ec09ecc0127a87e8c0267fed15ea0e3c45a55a9f344a1776333a
 ```bash
 RUNROOT="$HOME/.local/lib/dsh-unified-0.2.2-rc.5.unified.1"
 npm install --prefix "$RUNROOT" @deepseek-ai/dsh@0.2.2-rc.5
-tar -xzf "$HOME/Downloads/dsh-unified-0.9.0/dsh-tools-0.2.2-rc.5.unified.1.tgz" \
+tar -xzf "$HOME/Downloads/dsh-unified-0.9.1/dsh-tools-0.2.2-rc.5.unified.1.tgz" \
   -C "$RUNROOT/node_modules/@deepseek-ai/dsh-tools" --strip-components=1
 
 DSH="$RUNROOT/node_modules/.bin/dsh"
@@ -60,7 +67,7 @@ rc.5 运行时版本（`0.2.2-rc.5`）落在插件声明区间 `>=0.2.2-rc.3.uni
 ```bash
 PROFILE=lab
 "$DSH" plugin --profile "$PROFILE" add \
-  "$HOME/Downloads/dsh-unified-0.9.0/dsh-tool-registry-0.9.0.tgz"
+  "$HOME/Downloads/dsh-unified-0.9.1/dsh-tool-registry-0.9.1.tgz"
 ```
 
 在 `$DSH_HOME/profiles/lab/cordis.patch.yml`（未设置 `DSH_HOME` 时为
@@ -105,11 +112,11 @@ PROFILE=lab
 
 0.3.4 曾于 2026-11-18 以双语 schema 检索形态单独实装，与 main 上的 0.3.4 同号
 不同内容；0.3.5 起两条线合一。0.8.0 起的 `local-onnx` 后端与 0.9.0 的消歧层
-是同一条线的延续，请以 0.9.0 为准。
+是同一条线的延续，请以 0.9.1 为准。
 
 ## 源码
 
-- 插件：https://github.com/huangzhixin0420/dsh-tool-registry/tree/v0.9.0
+- 插件：https://github.com/huangzhixin0420/dsh-tool-registry/tree/v0.9.1
 - 模型分发仓：https://github.com/huangzhixin0420/dsh-onnx-models/releases/tag/v0.8.0
 - 定制 core：https://github.com/huangzhixin0420/deepseek-harness/tree/dsh-tools-v0.2.2-rc.5.unified.1
 
