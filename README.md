@@ -236,6 +236,48 @@ tool_search(query)
   └─ 融合：关键词命中 + 相似度候选按 RRF 合并 → 分页
 ```
 
+#### 检索消歧层（0.9.0）
+
+中文工具检索里，**排序比召回更容易出问题**。实测（基准 40 条 + 独立 holdout 47 条）：
+纯关键词 Top1 = 33/40 · 32/47；纯向量 Top1 = 23/40 · 28/47；两者 RRF 融合后
+83/87（95.4%）。逐条定位发现：**失败全部不是召回失败**（期望工具都在 Top4 以内），
+而是排序错——因为区分信息压根不在语义空间里：
+
+```
+「这张截图里写的是什么字」期望 inspect_image
+  read_image    相似度 0.440
+  inspect_image 相似度 0.440   ← 完全相同
+```
+
+两个工具的描述都是「Read images」，没有一句说「什么时候用哪个」。此时换更强的
+模型**没用**：RRF 权重调参、交叉编码器（bge-reranker-v2-m3）、LLM 重排三种手段
+全部卡在同一批样本上。
+
+0.9.0 加了**消歧层**（`lib/disambiguation.js`）：
+
+- **只注入独占词**：某词在静态词表里只属于一个工具才算独占。共享词（如
+  `read_image` / `inspect_image` 共有的「图片」「截图」）不携带区分信息，
+  注入只会把两者的相似度拉平。
+- **对比说明写用户会说的话**：「这张截图写了什么」而不是「视觉理解」。
+- **最长词即具体性**：`matchEntries` 的词表命中分从固定 10 改为
+  `10 + 最长命中字数`。「整理进」（3 字，`memory_store` 独占）因此压过
+  「记忆」（2 字，三个工具共享）。权重 1 分/字，不改变
+  「名称 20 > 描述 20 > 词表 10+」的既有优先级契约。
+- **消歧文本进向量文档也进签名**：签名变化触发磁盘缓存全量重算，
+  否则会留下「没有消歧信息」的旧向量，检索静默失真。
+
+实测结果（生产真实链路 `matchEntries` + RRF 融合）：
+
+| 模型 | 0.8.x Top1 / Top3 | 0.9.0 Top1 / Top3 |
+|---|---|---|
+| MiniLM 多语言 384 | 83.9% / 98.9% | 94.3% / 100% |
+| BGE-small 中文 512 | 79.3% / 100% | 98.9% / 100% |
+| **BGE-base 中文 768** | 86.2% / 100% | **100% / 100%** |
+| **BGE-M3 多语言 1024** | 96.6% / 100% | **100% / 100%** |
+
+`bge-base` 用 404MB 权重拿到 100%，优于 `bge-m3` 的 2.1GB —— 消歧层把
+「模型差距」抹平了。
+
 #### 模型预设与主设置入口（0.7.2）
 
 配置入口在 **DSH 主设置 → 工具检索**（官方 `settings.section` 插槽，排序在「模型」
@@ -642,16 +684,29 @@ profile 直接 import 开发目录，源码一保存就通过 HMR 作用于线�
 
 **版本纪律**：打包后不得再改包内文件。要改就改源码、升版本号（patch 递增）、重新
 `npm pack`，再重装 tarball——不允许在同版本号下替换已打包的内容。本次发布版本为
+**0.9.0**（新增检索消歧层与最长词加权：中文工具检索 Top1 从 96.6% 提升到 **100%**
+（基准 40 + holdout 47 共 87 条）；消歧文本进入向量文档并纳入签名，签名变化触发
+向量缓存全量重算。0.8.x 的本地 ONNX 后端、镜像源、下载重试、进度口径修复、
+UI 两义性修复与 validate 真推理自检全部保留）。
+
+**0.8.0–0.8.8**（本地 ONNX 自包含向量后端路线）：`local-onnx` 后端不依赖外部嵌入
+服务，transformers.js 在插件子进程内直接算向量；模型可从镜像源一键下载安装
+（镜像 404 自动回退 Hugging Face 官方源）；大文件下载自带自动重试与断点续传；
+修正进度百分比与字节数的量纲口径；修复设置页「启用」点了没反应与模型卡两义性；
+`validate` 端点改为做**真实推理自检**（加载权重跑一次核对输出维度），不再只查
+文件在位。
+
 **0.7.2**（修复生产 GUI 浏览器 timer 非法调用：默认 setTimeout/clearTimeout 改为 window/globalThis 绑定包装，保留 opts 注入；新增严格 this===window 的 startDownload→poll→validate/save/取消/dispose 回归。0.7.1 静态 inject 与 0.7.0 下载能力不变）。
 
 **0.7.1**（修复 0.7.0 真实部署事故：把 webServer/connection 改成 rc.5 官方静态 inject，apply 直接用注入服务注册同源 API；不再 ctx.get 静默跳过。新增真实 Cordis Context 装载测试，证明四路由注册且匿名 401/认证 200。0.7.0 的一键下载/四模型 manifest/主动索引保持不变）。
 旧 `0.2.1`、`0.3.0`、`0.3.1`、`0.3.2`、`0.3.3`、`0.3.4`、`0.3.5`、`0.4.0`、
-`0.5.0`、`0.5.1`、`0.6.0` tarball 不得覆盖。`0.3.4` 曾于 2026-11-18 以双语检索形态单独实装
+`0.5.0`、`0.5.1`、`0.6.0`、`0.7.0`、`0.7.1`、`0.7.2`、`0.8.0`–`0.8.8`
+tarball 不得覆盖。`0.3.4` 曾于 2026-11-18 以双语检索形态单独实装
 到 web profile，与 main 上的同名 tarball 内容不同；`0.3.5` 起两条线合一。
 
 **运行根前提**：本插件要求同 release train 的完整 DSH 运行根，0.3.5 起支持两条：
 
-| 运行根 | CLI / 官方 bundle / 全部 peer | 定制 core `@deepseek-ai/dsh-tools` | 装 0.7.2 是否需要 `allow-version` |
+| 运行根 | CLI / 官方 bundle / 全部 peer | 定制 core `@deepseek-ai/dsh-tools` | 装 0.9.0 是否需要 `allow-version` |
 |---|---|---|---|
 | rc.3 线 | `0.2.2-rc.3` | `0.2.2-rc.3.unified.1` / `.unified.2`（schema 检索验证基线为 `.unified.2`） | **需要**（CLI 版本号低于兼容下限） |
 | rc.5 线 | `0.2.2-rc.5` | `0.2.2-rc.5.unified.1` | **不需要** |
@@ -660,10 +715,10 @@ profile 直接 import 开发目录，源码一保存就通过 HMR 作用于线�
 运行根（反之亦然）。插件 `dsh.compatibility.dsh` 区间保持
 `>=0.2.2-rc.3.unified.1 <0.3.0`（本轮不扩大，`.unified.1` 宿主仍可安装）：
 
-- **rc.5 运行根**：CLI `0.2.2-rc.5` 本身落在区间内，安装 `dsh-tool-registry@0.7.2`
+- **rc.5 运行根**：CLI `0.2.2-rc.5` 本身落在区间内，安装 `dsh-tool-registry@0.9.0`
   **免豁免**直装；
 - **rc.3 运行根**：CLI 版本号仍是 `0.2.2-rc.3`，低于下限，安装固定 tarball 前
-  **必须**对 `dsh-tool-registry@0.7.2` + CLI `0.2.2-rc.3` 使用官方 exact
+  **必须**对 `dsh-tool-registry@0.9.0` + CLI `0.2.2-rc.3` 使用官方 exact
   `allow-version` 豁免。
 
 不得放宽 peer、伪造 `engines.dsh` 或全局关闭兼容门。
@@ -672,11 +727,11 @@ profile 直接 import 开发目录，源码一保存就通过 HMR 作用于线�
 
 ```bash
 # 1. 打包（在仓库根目录）。文件名里的版本取自 package.json 的 version 字段
-npm pack                      # 产出 dsh-tool-registry-0.7.2.tgz
+npm pack                      # 产出 dsh-tool-registry-0.9.0.tgz
 
 # 2. 装进 profile（tarball 路径用绝对路径）；运行根为 CLI 0.2.2-rc.5 +
 #    定制 core 0.2.2-rc.5.unified.1，版本区间已满足，不需要 allow-version
-dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.7.2.tgz
+dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.9.0.tgz
 
 #   `dsh plugin add` 会把包名追加进 package.json 的 dsh.profile.bundles；
 #   若没自动追加，手工在 bundles 里加一行 "dsh-tool-registry"。
@@ -692,14 +747,14 @@ dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.7.2.tgz
 
 ```bash
 # 1. 打包（同上）
-npm pack                      # 产出 dsh-tool-registry-0.7.2.tgz
+npm pack                      # 产出 dsh-tool-registry-0.9.0.tgz
 
 # 2. 在隔离 profile 先登记 exact exemption；生产由主代理审查后同样执行
-dsh plugin --profile <profile> allow-version dsh-tool-registry@0.7.2 \
+dsh plugin --profile <profile> allow-version dsh-tool-registry@0.9.0 \
   --dsh-version 0.2.2-rc.3 --accept-risk
 
 # 3. 装进 profile（tarball 路径用绝对路径）
-dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.7.2.tgz
+dsh plugin --profile <profile> add /abs/path/dsh-tool-registry-0.9.0.tgz
 
 # 4. 在 cordis.patch.yml 里启用（顶层 id 必须带 name）
 - id: tool-registry
