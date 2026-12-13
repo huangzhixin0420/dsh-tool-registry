@@ -28,11 +28,13 @@ import { fileURLToPath } from "node:url";
 
 import { Context } from "@deepseek-ai/cordis";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
+import { patchToolsCompat } from "./helpers/runtime-030.js";
+import * as NativeToolRegistry from "@deepseek-ai/dsh-tool-registry-native";
+import { MemorySessionDataService } from "@deepseek-ai/dsh-agent-loop-testkit";
 import { ShadowRegistry } from "../lib/shadow.js";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import AgentRegistry from "@deepseek-ai/dsh-agent";
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
-import { apply as nativeExecutorApply } from "@deepseek-ai/dsh-tool-executor-native";
 import { createScope, scopeTarget } from "@deepseek-ai/dsh-scope";
 
 import { apply as registryApply, inject as registryInject, name as registryName } from "../index.js";
@@ -97,14 +99,19 @@ async function runtime(options = {}) {
   process.env.DSH_HOME = TMP_HOME;
   const ctx = new Context();
   provideWebServices(ctx);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(ToolsService);
+  await ctx.plugin(MemorySessionDataService);
+
   await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
+  await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   await ctx.plugin(AgentRegistry);
-  // root 层的原生 executor：生产由 `dsh-base/cordis.patch.yml:501-502` 提供。
-  // 缺了它时任何 `resolve()` 都会抛 `TOOL_EXECUTOR_UNAVAILABLE`，
-  // 测不出「网关是否被装上」这件事本身。
-  await ctx.plugin({ name: "native-tool-executor", inject: ["tools"], apply: nativeExecutorApply });
+  // 0.3.0：root 层的执行根由 `dsh-base` 提供（native root）。缺了它时任何
+  // 工具查询都会抛 `TOOL_REGISTRY_UNAVAILABLE`，测不出「网关是否被装上」。
 
   for (const name of options.globalTools ?? ["read", "write", "bash"]) {
     ctx.tools.register(makeTool(name, `global ${name}`));
@@ -603,8 +610,16 @@ test("安装失败后可重试成功，且不含残留代理", async () => {
 async function shadowHarness() {
   const ctx = new Context();
   provideWebServices(ctx);
-  await ctx.plugin(SystemPrompt);
+  await ctx.plugin(MemorySessionDataService);
+
+  await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
   await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
 
   const presetKey = "preset:shadow-harness";
   const presetScope = createScope(ctx, presetKey);

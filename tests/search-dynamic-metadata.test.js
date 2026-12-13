@@ -20,6 +20,10 @@ import os from "node:os";
 import path from "node:path";
 import { Context } from "@deepseek-ai/cordis";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
+import { patchToolsCompat } from "./helpers/runtime-030.js";
+import * as NativeToolRegistry from "@deepseek-ai/dsh-tool-registry-native";
+import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
+import { MemorySessionDataService } from "@deepseek-ai/dsh-agent-loop-testkit";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { createScope } from "@deepseek-ai/dsh-scope";
 
@@ -108,8 +112,16 @@ function makeCoordinator({ decorate = () => undefined, injectGhost = false, tran
 /** 造一个带 agent scope 网关与可选协调器的运行时。 */
 async function harness({ rootTools = [], metadataCoordinator, agent: agentOption } = {}) {
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt);
+  await ctx.plugin(MemorySessionDataService);
+
+  await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
   await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   let llmCalls = 0;
   ctx.provide("llm", {
     stream: () => {

@@ -26,26 +26,30 @@ DSH 默认把**全部可见工具**的 JSON Schema 逐条塞进每次模型请�
 
 ## 工作机制
 
-DSH 的工具可见性有两层，插件在**注册层**做准入，所以「未激活」是**看不见也调不到**，而不只是看不见：
+DSH 的工具可见性有两层，插件在**注册层**做准入，所以「未激活」是**看不见也调不到**，而不只是看不见。
 
-1. **声明层**：`executor.describe(definitions(scope, toolSet))` 决定哪些 schema 进模型请求。
-2. **执行层**：`tools.executable(name, scope, toolSet)` 决定模型按名字调用时能否真的执行。
+**DSH 0.3.0**：
 
-插件用定制 DSH 的 `tools.restrict({ allow, includeOwn: true })` 做统一准入：
+1. **声明层**：`ToolStep.capture(tools, agent)` 抓一次该 scope 当前可见的条目声明，
+   `systemPrompt.assemble({ toolStep })` 用同一份声明渲染 prompt 的 `tools` 数组。
+2. **执行层**：`tools.execute({ calls, agent, toolStep })` 只跑该步骤声明过的条目；
+   模型按名字调用未声明的工具会失败为 `UNKNOWN_TOOL`。
+
+执行入口由 **root tool registry** 承担（`ctx.tools.setRoot(registry)`）：默认是
+`@deepseek-ai/dsh-tool-registry-native`，由 `dsh-base` 挂好。**本插件不接管 root**
+——接管会抢占部署选择的执行模式（PTC root 与 native root 语义不同）。
+
+插件用 DSH 的 `tools.restrict({ allow, includeOwn: true })` 做统一准入：
 
 ```
 agent/created
   └─ agent scope 挂网关（inject: tools, systemPrompt）
        ├─ register tool_search / tool_activate（own scope，永久常驻）
        ├─ restoreActivated()：从会话历史恢复仍注册的已用工具
-       ├─ shadows.sync(ctx)：
-       │    catalog(scope) → 注册全集（近者覆盖、不受 restriction/when 影响）
-       │    allow = 仍注册的两个目录工具 + 已激活且仍存在的受管工具
-       │    tools.restrict({ allow, includeOwn: true })
-       └─ installExecutor：链上无 executor 时才补最小 native delegate
-            （在目录工具全部注册成功并完成首次 sync **之后**才安装——
-             cordis 的 effect 工厂在 apply 同步栈立即执行，effect 的书写
-             位置就是执行位置；`tests/gateway.test.js` 有源码顺序断言）
+       └─ shadows.sync(ctx)：
+            catalog(scope) → 注册全集（近者覆盖、**限制前**）
+            allow = 仍注册的两个目录工具 + 已激活且仍存在的受管工具
+            tools.restrict({ allow, includeOwn: true })
 ```
 
 `catalog(scope)` 是注册全集，只用于目录和「工具是否仍存在」判断，不授予可见性或
@@ -360,8 +364,9 @@ bge-m3。四张卡都可下载缺失权重；本机已有 512/1024 时按文件�
 - **任务串行**：同一模型单飞；全局一次只跑一个下载任务，第二个请求返回 409。
 - **路径安全**：API 只接受内置 preset id，不接受 URL/路径；manifest 内文件路径
   统一拒绝绝对路径/`..`，目标根目录可用 `TOOL_REGISTRY_MODEL_ROOT` 覆盖（测试/部署）。
-- **API**：同源 HTTP，沿用 DSH rc.5 官方 `webServer.register` +
-  `connection.requestRejection` 鉴权；浏览器侧只带同源 Cookie，不接受客户端 token。
+- **API**：同源 HTTP，用 DSH 0.3.0 的 `webServer.register({ auth: "required" })`
+  做**路由级鉴权**——未准入的请求在派发前就被挡掉，不会进入 handler；浏览器侧只带
+  同源 Cookie，不接受客户端 token。
   - `GET /tool-registry/models`：四卡片状态快照
   - `POST /tool-registry/models/download` `{presetId}`
   - `POST /tool-registry/models/cancel` `{presetId}`
@@ -390,17 +395,20 @@ fail-open 且日志去重，不阻塞 `apply`。
 0.7.1 改为 rc.5 官方静态依赖：
 
 ```js
-export const inject = ["agents", "tools", "systemPrompt", "webServer", "connection"];
+export const inject = ["agents", "tools", "systemPrompt", "webServer"];
 ```
 
-apply 直接使用 `ctx.webServer.register({ kind:"exact", path, handler })` 与
-`ctx.connection.requestRejection(req)`，不再 `ctx.get`。缺服务时由 Cordis 依赖解析
-阻止 apply，不会静默丢 API。API 路径与官方 `open-in-app` 同源绝对路径一致：
-`/tool-registry/models` 等，不带 `/api` 前缀；浏览器只带同源 Cookie。
+apply 直接使用 `ctx.webServer.register({ kind:"exact", path, auth:"required",
+handler })`，不再 `ctx.get`。缺服务时由 Cordis 依赖解析阻止 apply，不会静默丢
+API。API 路径与官方 `open-in-app` 同源绝对路径一致：`/tool-registry/models` 等，
+不带 `/api` 前缀；浏览器只带同源 Cookie。
 
-本插件兼容声明仍只列 web profile；`webServer`/`connection` 由 web 宿主提供。
-不提供这两个服务的非 web 宿主不会装载 0.7.1 的下载 API（框架依赖显式等待/失败，
-而不是静默降级）。
+0.3.0 变化：**不再需要 `connection` 服务**。0.2.2 的
+`ctx.connection.requestRejection()` 已移除，鉴权改由 web server 的路由级
+`auth` 承担，所以 `inject` 里去掉了 `connection`。
+
+本插件兼容声明仍只列 web profile；`webServer` 由 web 宿主提供。不提供该服务的
+非 web 宿主不会装载 0.7.1 的下载 API（框架依赖显式等待/失败，而不是静默降级）。
 
 #### 0.7.2 浏览器定时器绑定修复
 
@@ -601,23 +609,26 @@ miss 时用同名最近变体的旧词表临时兜底（当前签名始终优先
 - **恢复是体验增强，不是正确性前提**：历史读取或过滤失败只警告、不阻断会话创建，
   activated 保持为空，模型仍可经 `tool_search` 重新激活。恢复路径永不 reject。
 
-## executor 自动检测
+## 执行根（root tool registry）
 
-插件**默认不接管**已有的工具 executor：
+DSH 0.3.0 删除了 executor 概念，执行由 **root tool registry** 承担：
 
-- 安装网关时沿 scope 链检测（`tools.selectExecutor(scope)`，含 root 回落）：
-  **链上已有可用 executor → 不安装 delegate**，目录工具的执行沿用现有 executor。
-  这是生产常态（dsh-base patch 在 root 常驻 native executor），只记 debug 日志。
-- **链上确实没有 executor → 补最小 native delegate**：此时 `systemPrompt.tools()`
-  第一步就要 `selectExecutor().describe()`，原生执行链整体断裂，目录工具连 schema
-  都渲染不出来。delegate 是 native，`describe()`/`execute()` 原样投影 admitted 集。
-  这是**罕见恢复路径**（不在常规生产出现），安装时记一条明确 warn 留痕。
-- **PTC 兼容**：PTC preset 在 root 挂的是 `@deepseek-ai/dsh-tool-executor-ptc`，
-  链上检测会发现它存在而不接管，PTC 语义不受影响，`run_code` 照常可用。
-- 同 scope 第二个 executor 会抛 `Only one tool executor may be registered in each
-  scope`，所以检测发生在 `setExecutor` 之前；delegate 只在目录工具全部注册成功
-  并完成首次准入 sync 之后安装，卸载精确释放槽位（见 `tests/executor.test.js`
-  与 `tests/gateway.test.js` 的顺序断言）。
+- root 由**部署**选择并挂载：`ctx.tools.setRoot(registry)`。`dsh-base` 默认挂
+  `@deepseek-ai/dsh-tool-registry-native`；PTC 部署挂 `@deepseek-ai/dsh-tool-registry-ptc`。
+- root 通过 `include()` 拿到每个 scope 当前可见的注册，模型步骤用
+  `ToolStep.capture(tools, agent)` 抓一次声明，`ctx.tools.execute()` 只跑该步骤
+  声明过的条目。
+- **本插件不装 root**：装 root 会抢占部署选择的执行模式。core 对同一 scope 只接受
+  一个 root（`Only one root tool registry may be installed in each scope`），
+  所以插件能装上就证明它没有接管。
+- 缺 root 是**部署配置错误**，core 自己会抛 `ToolRegistryUnavailableError`
+  （"Load a native or PTC tool registry in this composition before running the
+  agent."）。插件只在 `lib/executor.js` 里做一次**只读探测**
+  （`detectRootAvailable()`），缺 root 时记一条 debug 痕迹，不装任何东西。
+
+准入层因此从 executor 换成了 scope restriction：`ctx.tools.restrict({ allow,
+includeOwn: true })` 在 agent scope 上掩蔽未激活工具（**含该 scope 自身注册的
+工具**），保留目录工具与已激活工具。
 
 ## 配置
 
@@ -720,24 +731,31 @@ UI 两义性修复与 validate 真推理自检全部保留）。
 tarball 不得覆盖。`0.3.4` 曾于 2026-11-18 以双语检索形态单独实装
 到 web profile，与 main 上的同名 tarball 内容不同；`0.3.5` 起两条线合一。
 
-**运行根前提**：本插件要求同 release train 的完整 DSH 运行根，0.3.5 起支持两条：
+**运行根前提**：本插件要求同 release train 的完整 DSH 运行根，支持三条：
 
-| 运行根 | CLI / 官方 bundle / 全部 peer | 定制 core `@deepseek-ai/dsh-tools` | 装 0.9.0 是否需要 `allow-version` |
+| 运行根 | CLI / 官方 bundle / 全部 peer | core `@deepseek-ai/dsh-tools` | 需要 `allow-version` |
 |---|---|---|---|
 | rc.3 线 | `0.2.2-rc.3` | `0.2.2-rc.3.unified.1` / `.unified.2`（schema 检索验证基线为 `.unified.2`） | **需要**（CLI 版本号低于兼容下限） |
 | rc.5 线 | `0.2.2-rc.5` | `0.2.2-rc.5.unified.1` | **不需要** |
+| **0.3.0 线** | `0.3.0-rc.1` | `0.3.0-rc.1`（**需带 `catalog(scope)` + `restrict({ includeOwn })`** 的定制 core） | 见下 |
 
-禁止把定制 core 单独塞进旧 `0.2.2-rc.1` 安装树，也不要把 rc.5 的 core 混进 rc.3
-运行根（反之亦然）。插件 `dsh.compatibility.dsh` 区间保持
-`>=0.2.2-rc.3.unified.1 <0.3.0`（本轮不扩大，`.unified.1` 宿主仍可安装）：
+禁止把定制 core 单独塞进旧 `0.2.2-rc.1` 安装树，也不要把不同线的 core 混进
+同一运行根（反之亦然）。
 
-- **rc.5 运行根**：CLI `0.2.2-rc.5` 本身落在区间内，安装 `dsh-tool-registry@0.9.0`
-  **免豁免**直装；
-- **rc.3 运行根**：CLI 版本号仍是 `0.2.2-rc.3`，低于下限，安装固定 tarball 前
-  **必须**对 `dsh-tool-registry@0.9.0` + CLI `0.2.2-rc.3` 使用官方 exact
-  `allow-version` 豁免。
+**0.3.0 线的额外要求**（0.11.0 起）：
 
-不得放宽 peer、伪造 `engines.dsh` 或全局关闭兼容门。
+- 官方 `0.3.0-rc.1` 发布包的 `dsh-tools` **没有** `catalog(scope)`，`restrict()`
+  也不认 `includeOwn`——那会让 own 层工具静默漏出准入。插件在 `apply()` 里
+  **实测**这两个能力（见 `lib/core-capabilities.js`），不满足就**启动即报错**，
+  给出可读提示，绝不静默放行。
+- 插件 `dsh.compatibility.dsh` 区间放宽到 `>=0.2.2-rc.3.unified.1 <0.4.0`：
+  - **rc.5 运行根**：CLI `0.2.2-rc.5` 本身落在区间内，**免豁免**直装；
+  - **0.3.0 运行根**：CLI `0.3.0-rc.1` 落在区间内，**免豁免**直装（前提是 core
+    带上述两个扩展）；
+  - **rc.3 运行根**：CLI 版本号仍是 `0.2.2-rc.3`，低于下限，安装固定 tarball 前
+    **必须**对插件 + CLI `0.2.2-rc.3` 使用官方 exact `allow-version` 豁免。
+
+不得伪造 `engines.dsh` 或全局关闭兼容门。
 
 **rc.5 运行根安装**（无需豁免）：
 
@@ -823,23 +841,23 @@ dsh plugin --profile <lab-profile> add link:/abs/path/dsh-tool-registry
 
 ## 兼容性与限制
 
-- **DSH 版本**：支持两条完整运行根——CLI/官方 bundle/全部 peer 为 `0.2.2-rc.3` +
+- **DSH 版本**：支持三条完整运行根——CLI/官方 bundle/全部 peer 为 `0.2.2-rc.3` +
   定制 core `0.2.2-rc.3.unified.1` / `.unified.2`（schema 检索验证基线为
-  `.unified.2`），或 `0.2.2-rc.5` + `0.2.2-rc.5.unified.1`。插件兼容声明仍为
-  `>=0.2.2-rc.3.unified.1 <0.3.0`（未扩大）：rc.5 运行根直接满足、装 `0.7.2`
-  免豁免；rc.3 运行根需官方 exact `allow-version`。依赖 `tools.catalog(scope)`
-  （unified.2 起投影模型可见字段）、`tools.restrict({ includeOwn: true })`、
-  `agent.ctx`、`NativeToolExecutor` 导出。
-- **官方 core 启动即报错（0.3.5 起的能力守卫）**：`apply()` 在 `enabled` 判定后
-  立刻探测 `ctx.tools.catalog` 与 `ctx.tools.restrict`。官方 core 上两者不具备
-  （没有 `catalog()`；`restrict()` 不认 `includeOwn`，会静默只门控继承层），
-  插件直接抛出可读错误，说明需要 unified 定制 core
-  ≥`0.2.2-rc.3.unified.1`——不会拖到首个会话才 `TypeError`，也不会让 own 层
-  Team/MCP 工具静默漏出准入。插件停用（`enabled: false`）时保持惰性，不探测、
-  不报错。
-- **PTC 可共存**：executor 自动检测保证插件不覆盖任何已有 executor（含 PTC）。
-  root 是 PTC 时插件不接管，`run_code` 照常出现；root 没有任何 executor 时插件才
-  补 native delegate。
+  `.unified.2`），或 `0.2.2-rc.5` + `0.2.2-rc.5.unified.1`，或 **`0.3.0-rc.1` +
+  带 `catalog(scope)` + `restrict({ includeOwn })` 的定制 core**。插件兼容声明为
+  `>=0.2.2-rc.3.unified.1 <0.4.0`：rc.5 与 0.3.0 运行根直接满足、免豁免；rc.3
+  运行根需官方 exact `allow-version`。依赖 `tools.catalog(scope)`、
+  `tools.restrict({ includeOwn: true })`、`agent.ctx`。
+- **core 能力守卫（启动即报错）**：`apply()` 在 `enabled` 判定后**实测** core 的
+  `catalog(scope)` 与 `restrict({ includeOwn: true })`。不认这两个扩展的 core 上，
+  插件直接抛出可读错误——不会拖到首个会话才 `TypeError`，也不会让 own 层
+  Team/MCP 工具静默漏出准入。之所以必须实测而不是读源码：0.3.0 的 `restrict()`
+  对未知键**不报错**，不认 `includeOwn` 的 core 会静默只门控继承层。
+  插件停用（`enabled: false`）时保持惰性，不探测、不报错。
+- **PTC 可共存**：插件**不接管 root**（执行根由部署选择并挂载），所以 root 是 PTC
+  时插件不干预，`run_code` 照常出现；core 对同一 scope 只接受一个 root
+  （`Only one root tool registry may be installed in each scope`），插件能装上就
+  证明它没有接管。
 - **向量检索不依赖定制 core 扩展**：它只用全局 `fetch`、`node:crypto` 与
   `$DSH_HOME` 下的一个 JSON 缓存；0.7.2 不再需要凭据服务（旧字段解析保留）。
   因此向量检索在官方 core 上同样可用，只是插件的目录/准入主体仍要求 unified
@@ -884,15 +902,10 @@ dsh plugin --profile <lab-profile> add link:/abs/path/dsh-tool-registry
   前 sync，激活后没有刷新点，掩蔽集要等下一次 `tool_search` 才更新。
 - **资源清理要注册进 `agent.ctx.effect(...)`**。`agent/disposed` 触发时 scope 已
   dispose，此时再注册会抛 `cannot create effect on inactive context`。
-- **executor 检测必须在 `setExecutor` 之前、绑定必须在所有注册成功之后**。
-  `setExecutor` 的清理只把 `record.executor` 置空，而 `selectExecutor` 沿 scope 链
-  遇到该 record 就 break、**不会回退到 root**（`dsh-tools/lib/index.js:626-634`，
-  隔离探针实测释放后 `TOOL_EXECUTOR_UNAVAILABLE` 且 scoped record 仍留在 map 里）。
-  半途失败先占槽位会让该会话永久不可用。
-- **目录实时性不受元数据缓存影响**：准入掩蔽后的 `toolSet` 直接决定 `describe()`
-  的入参，`assembly.tools` 只含两个目录工具与已激活工具；目录每次从 `catalog(scope)`
-  的注册全集直出，新增/注销工具即时反映。缓存只保存中文检索增强词表，不回灌
-  幽灵工具、不决定工具存在或准入。
+- **目录实时性不受元数据缓存影响**：准入掩蔽后的可见集直接决定
+  `assembly.tools` 的内容，它只含两个目录工具与已激活工具；目录每次从
+  `catalog(scope)` 的注册全集直出，新增/注销工具即时反映。缓存只保存中文检索
+  增强词表，不回灌幽灵工具、不决定工具存在或准入。
 
 ### 已知边界
 

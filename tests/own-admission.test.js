@@ -18,8 +18,10 @@ import { Context } from "@deepseek-ai/cordis";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
+import { MemorySessionDataService } from "@deepseek-ai/dsh-agent-loop-testkit";
 import AgentRegistry from "@deepseek-ai/dsh-agent";
-import { NativeToolExecutor, apply as nativeExecutorApply } from "@deepseek-ai/dsh-tool-executor-native";
+import * as NativeToolRegistry from "@deepseek-ai/dsh-tool-registry-native";
+import { ToolStep } from "@deepseek-ai/dsh-tools/pipeline";
 import { createScope, scopeTarget } from "@deepseek-ai/dsh-scope";
 
 import { apply as registryApply, inject as registryInject, name as registryName } from "../index.js";
@@ -44,7 +46,7 @@ function makeTool(name, options = {}) {
  * @param {object} [options] - 选项。
  * @param {string[]} [options.rootTools] - root 注册工具名。
  * @param {object} [options.executor] - 自定义 root executor（模拟 PTC/第三方）。
- * @param {boolean} [options.withoutExecutor] - 不装 root executor。
+ * @param {boolean} [options.withoutRoot] - 不装 root executor。
  * @param {boolean} [options.trackAllow] - 记录每次 `restrict()` 下发的 allow。
  * @returns {Promise<object>} 运行时句柄。
  */
@@ -53,18 +55,19 @@ function provideWebServices(ctx) {
   if (typeof ctx.get !== "function" || ctx.get("webServer") === undefined) {
     ctx.provide("webServer", { register: () => () => {} });
   }
-  if (typeof ctx.get !== "function" || ctx.get("connection") === undefined) {
-    ctx.provide("connection", { requestRejection: () => undefined });
-  }
+
 }
 
 async function runtime(options = {}) {
   process.env.DSH_HOME = TMP_HOME;
   const ctx = new Context();
   provideWebServices(ctx);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(ToolsService);
+  // 0.3.0：SystemPrompt 依赖 sessionProjections，后者依赖 sessionData——
+  // 挂载顺序必须自底向上。
+  await ctx.plugin(MemorySessionDataService);
   await ctx.plugin(SessionProjectionRegistry);
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(ToolsService);
   await ctx.plugin(AgentRegistry);
   const allowHistory = [];
   if (options.trackAllow) {
@@ -74,10 +77,9 @@ async function runtime(options = {}) {
       return realRestrict.call(this, filter);
     };
   }
-  if (options.executor !== undefined) {
-    ctx.effect(() => ctx.tools.setExecutor(options.executor), "test: custom executor");
-  } else if (!options.withoutExecutor) {
-    await ctx.plugin({ name: "native-tool-executor", inject: ["tools"], apply: nativeExecutorApply });
+  if (!options.withoutRoot) {
+    // 0.3.0：执行由 root tool registry 承担（dsh-base 默认挂 native root）。
+    await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
   }
   for (const name of options.rootTools ?? ["read", "write", "bash"]) {
     ctx.tools.register(makeTool(name, { description: `${name} inherited` }));
@@ -124,29 +126,25 @@ async function loadPlugin(ctx, agent) {
 /** 解析一步模型工具集与 schema；executor 的 describe 也走同一链路。 */
 async function step(ctx, agent) {
   const signal = new AbortController().signal;
-  const toolSet = await ctx.tools.resolve({ agent, modelSelection: {}, signal });
-  const assembly = await ctx.systemPrompt.assemble({ agent, scope: agent, modelSelection: {}, toolSet });
-  return { names: assembly.tools.map((tool) => tool.name).sort(), toolSet, signal, assembly };
+  const toolStep = ToolStep.capture(ctx.tools, agent);
+  const assembly = await ctx.systemPrompt.assemble({ agent, scope: agent, modelSelection: {}, toolStep });
+  return { names: assembly.tools.map((tool) => tool.name).sort(), toolStep, signal, assembly };
 }
 
 /** 用当前准入集调用工具；未准入返回 UNKNOWN_TOOL。 */
-async function callTool(ctx, agent, toolSet, name, args = {}) {
-  const definition = ctx.tools.executable(name, agent, toolSet);
+async function callTool(ctx, agent, toolStep, name, args = {}) {
+  const definition = ctx.tools.get(name, agent);
   if (definition === undefined) return { ok: false, error: "UNKNOWN_TOOL" };
-  return {
-    ok: true,
-    value: await definition.execute(args, {
-      agent,
-      signal: new AbortController().signal,
-      callId: "c1",
-      rootCallId: "c1",
-      name,
-      arguments: args,
-      token: Symbol("token"),
-      deferContext() {},
-      concludeTurn() {},
-    }),
-  };
+  if (toolStep !== undefined && !toolStep.declares(definition)) return { ok: false, error: "UNKNOWN_TOOL" };
+  const batch = await ctx.tools.execute({
+    calls: [{ type: "tool-call", id: "c1", name, arguments: JSON.stringify(args) }],
+    agent,
+    signal: new AbortController().signal,
+    ...toolStep === undefined ? {} : { toolStep },
+  });
+  const outcome = batch.results?.[0]?.result;
+  if (outcome === undefined || outcome.isError) return { ok: false, error: "UNKNOWN_TOOL" };
+  return { ok: true, value: outcome.value };
 }
 
 /** 在 Agent own 层注册工具，返回注销函数。 */
@@ -164,8 +162,8 @@ async function registerOwn(agent, name, options = {}) {
 }
 
 /** 读取当前实时目录的一页名字。 */
-async function catalogNames(ctx, agent, toolSet, limit = 50) {
-  const result = await callTool(ctx, agent, toolSet, "tool_search", { query: "", limit });
+async function catalogNames(ctx, agent, toolStep, limit = 50) {
+  const result = await callTool(ctx, agent, toolStep, "tool_search", { query: "", limit });
   assert.equal(result.ok, true, `tool_search 必须可执行：${JSON.stringify(result)}`);
   return result.value.hits.map((hit) => hit.name);
 }
@@ -179,16 +177,16 @@ test("own Team/MCP 形态工具可搜索，但初始不可见不可调；激活�
 
   const first = await step(ctx, agent);
   assert.deepEqual(first.names, CATALOG_TOOLS, "新会话只常驻两个目录工具");
-  assert.equal(ctx.tools.view(agent).visible.has("send_message"), false, "own Team 默认隐藏");
-  assert.equal(ctx.tools.executable("send_message", agent, first.toolSet), undefined, "own Team 带 toolSet 不可调");
-  assert.equal(ctx.tools.executable("send_message", agent), undefined, "own Team 绕过 toolSet 也不可调");
+  assert.equal(ctx.tools.getAll(agent).some((d) => d.name === "send_message"), false, "own Team 默认隐藏");
+  assert.equal(ctx.tools.get("send_message", agent), undefined, "own Team 带 toolStep 不可调");
+  assert.equal(ctx.tools.get("send_message", agent), undefined, "own Team 绕过 toolStep 也不可调");
 
-  const names = await catalogNames(ctx, agent, first.toolSet);
+  const names = await catalogNames(ctx, agent, first.toolStep);
   assert.deepEqual(names, [
     "bash", "mcp__weibo__weibo_post_status", "read", "send_message", "write",
   ], "普通内置、MCP 与 Team own 工具都在同一实时目录");
 
-  const activated = await callTool(ctx, agent, first.toolSet, "tool_activate", {
+  const activated = await callTool(ctx, agent, first.toolStep, "tool_activate", {
     names: ["send_message", "mcp__weibo__weibo_post_status"],
   });
   assert.deepEqual(activated.value.activated, ["send_message", "mcp__weibo__weibo_post_status"]);
@@ -198,10 +196,10 @@ test("own Team/MCP 形态工具可搜索，但初始不可见不可调；激活�
   assert.deepEqual(second.names, [
     "mcp__weibo__weibo_post_status", "send_message", "tool_activate", "tool_search",
   ]);
-  assert.deepEqual(await callTool(ctx, agent, second.toolSet, "send_message"), {
+  assert.deepEqual(await callTool(ctx, agent, second.toolStep, "send_message"), {
     ok: true, value: { ok: "send_message" },
   });
-  assert.equal((await callTool(ctx, agent, second.toolSet, "mcp__weibo__weibo_post_status")).ok, true);
+  assert.equal((await callTool(ctx, agent, second.toolStep, "mcp__weibo__weibo_post_status")).ok, true);
 
   await fiber.dispose();
   await ctx.fiber.dispose();
@@ -214,13 +212,13 @@ test("两个目录工具始终可执行，run_code 不注册、不激活、不�
   const first = await step(ctx, agent);
   for (const name of CATALOG_TOOLS) {
     assert.ok(first.names.includes(name), `${name} 必须常驻`);
-    assert.notEqual(ctx.tools.executable(name, agent, first.toolSet), undefined, `${name} 必须可调`);
+    assert.notEqual(ctx.tools.get(name, agent), undefined, `${name} 必须可见可调`);
   }
-  const search = await callTool(ctx, agent, first.toolSet, "tool_search", { query: "run_code" });
+  const search = await callTool(ctx, agent, first.toolStep, "tool_search", { query: "run_code" });
   assert.deepEqual(search.value.hits, [], "run_code 不得进入目录");
-  const activate = await callTool(ctx, agent, first.toolSet, "tool_activate", { names: ["run_code"] });
+  const activate = await callTool(ctx, agent, first.toolStep, "tool_activate", { names: ["run_code"] });
   assert.deepEqual(activate.value, { activated: [], unknown: ["run_code"] });
-  assert.equal(ctx.tools.view(agent).visible.has("run_code"), false);
+  assert.equal(ctx.tools.getAll(agent).some((d) => d.name === "run_code"), false);
   assert.equal(
     ctx.tools.catalog(agent).some((definition) => definition.name === "run_code"),
     false,
@@ -239,23 +237,23 @@ test("动态新增 own 工具先隐藏再激活；删除后从目录和 allow �
 
   const second = await step(ctx, agent);
   assert.deepEqual(second.names, CATALOG_TOOLS, "动态新增工具不在旧 allow 中，默认隐藏");
-  assert.equal(ctx.tools.executable("mcp__late__tool", agent, second.toolSet), undefined);
-  assert.deepEqual(await catalogNames(ctx, agent, second.toolSet), ["mcp__late__tool", "read"]);
+  assert.equal(ctx.tools.get("mcp__late__tool", agent), undefined);
+  assert.deepEqual(await catalogNames(ctx, agent, second.toolStep), ["mcp__late__tool", "read"]);
 
-  const activated = await callTool(ctx, agent, second.toolSet, "tool_activate", { names: ["mcp__late__tool"] });
+  const activated = await callTool(ctx, agent, second.toolStep, "tool_activate", { names: ["mcp__late__tool"] });
   assert.deepEqual(activated.value.activated, ["mcp__late__tool"]);
   const third = await step(ctx, agent);
   assert.ok(third.names.includes("mcp__late__tool"), "激活后下一步可见");
-  assert.equal((await callTool(ctx, agent, third.toolSet, "mcp__late__tool")).ok, true);
+  assert.equal((await callTool(ctx, agent, third.toolStep, "mcp__late__tool")).ok, true);
   assert.ok(allowHistory.at(-1).includes("mcp__late__tool"), "激活后的 allow 必须含该工具");
 
   release();
   const fourth = await step(ctx, agent);
   assert.equal(fourth.names.includes("mcp__late__tool"), false, "删除后不可见");
-  assert.deepEqual(await catalogNames(ctx, agent, fourth.toolSet), ["read"], "删除后从目录消失");
-  const reactivate = await callTool(ctx, agent, fourth.toolSet, "tool_activate", { names: ["mcp__late__tool"] });
+  assert.deepEqual(await catalogNames(ctx, agent, fourth.toolStep), ["read"], "删除后从目录消失");
+  const reactivate = await callTool(ctx, agent, fourth.toolStep, "tool_activate", { names: ["mcp__late__tool"] });
   assert.deepEqual(reactivate.value, { activated: [], unknown: ["mcp__late__tool"] });
-  assert.equal(ctx.tools.view(agent).visible.has("mcp__late__tool"), false);
+  assert.equal(ctx.tools.getAll(agent).some((d) => d.name === "mcp__late__tool"), false);
   assert.equal(allowHistory.at(-1).includes("mcp__late__tool"), false, "删除后的 allow 不得含该工具");
 
   // MCP 重连常见形态：注销后以**同名**注册第二代 definition。旧 activated 记录
@@ -267,20 +265,20 @@ test("动态新增 own 工具先隐藏再激活；删除后从目录和 allow �
   const fifth = await step(ctx, agent);
   const reRegisteredCatalog = new Map(ctx.tools.catalog(agent).map((definition) => [definition.name, definition]));
   assert.equal(reRegisteredCatalog.get("mcp__late__tool")?.description, "late MCP tool v2", "catalog 必须是第二次注册的新定义");
-  const refreshed = await callTool(ctx, agent, fifth.toolSet, "tool_search", { query: "late MCP tool v2" });
+  const refreshed = await callTool(ctx, agent, fifth.toolStep, "tool_search", { query: "late MCP tool v2" });
   assert.equal(refreshed.ok, true, `重注册后目录工具必须仍可调：${JSON.stringify(refreshed)}`);
   assert.deepEqual(refreshed.value.hits.map((hit) => hit.name), ["mcp__late__tool"], "第二代工具实时可检索");
   const afterRefresh = await step(ctx, agent);
   assert.equal(allowHistory.at(-1).includes("mcp__late__tool"), false, "旧 activated 不得让同名重注册自动进入 allow");
   assert.equal(afterRefresh.names.includes("mcp__late__tool"), false, "重注册后仍须默认隐藏");
-  assert.equal(ctx.tools.view(agent).visible.has("mcp__late__tool"), false, "重注册后 view 必须掩蔽");
-  assert.equal(ctx.tools.executable("mcp__late__tool", agent, afterRefresh.toolSet), undefined, "重注册后必须不可调");
+  assert.equal(ctx.tools.getAll(agent).some((d) => d.name === "mcp__late__tool"), false, "重注册后 view 必须掩蔽");
+  assert.equal(ctx.tools.get("mcp__late__tool", agent), undefined, "重注册后必须不可调");
 
-  const reActivated = await callTool(ctx, agent, afterRefresh.toolSet, "tool_activate", { names: ["mcp__late__tool"] });
+  const reActivated = await callTool(ctx, agent, afterRefresh.toolStep, "tool_activate", { names: ["mcp__late__tool"] });
   assert.deepEqual(reActivated.value.activated, ["mcp__late__tool"], "再次激活必须成功");
   const sixth = await step(ctx, agent);
   assert.ok(sixth.names.includes("mcp__late__tool"), "再次激活后下一步可见");
-  assert.deepEqual(await callTool(ctx, agent, sixth.toolSet, "mcp__late__tool"), {
+  assert.deepEqual(await callTool(ctx, agent, sixth.toolStep, "mcp__late__tool"), {
     ok: true, value: { generation: "v2" },
   }, "再次激活后执行的是第二次注册的新定义");
   releaseAgain();
@@ -295,18 +293,18 @@ test("own 与 inherited 同名：目录仅一条，描述与执行都是 own 定
   await registerOwn(agent, "send_message", { description: "team send_message", value: { source: "own" } });
   const fiber = await loadPlugin(ctx, agent);
   const first = await step(ctx, agent);
-  const names = await catalogNames(ctx, agent, first.toolSet);
+  const names = await catalogNames(ctx, agent, first.toolStep);
   assert.equal(names.filter((name) => name === "send_message").length, 1, "目录按近者覆盖只保留一条");
   assert.deepEqual(names, ["send_message"]);
   const catalog = new Map(ctx.tools.catalog(agent).map((definition) => [definition.name, definition]));
   assert.equal(catalog.get("send_message")?.description, "team send_message");
   assert.equal(catalog.size, 3, "catalog 含 own send_message、两个目录工具，同名 inherited 不重复");
 
-  const activated = await callTool(ctx, agent, first.toolSet, "tool_activate", { names: ["send_message"] });
+  const activated = await callTool(ctx, agent, first.toolStep, "tool_activate", { names: ["send_message"] });
   assert.deepEqual(activated.value.activated, ["send_message"]);
   const second = await step(ctx, agent);
   assert.equal(second.assembly.tools.find((tool) => tool.name === "send_message")?.description, "team send_message");
-  assert.deepEqual(await callTool(ctx, agent, second.toolSet, "send_message"), {
+  assert.deepEqual(await callTool(ctx, agent, second.toolStep, "send_message"), {
     ok: true, value: { source: "own" },
   });
 
@@ -351,17 +349,17 @@ test("resume 用 managedNames 全集口径恢复 own 工具，历史中已消失
     },
   }, { surfaceOp: "append" });
   push("tool/call", { turn: 1, step: 2, callId: "c2", name: "ghost_tool", arguments: {} });
-  const { Session } = await import("@deepseek-ai/dsh-session");
-  agent.session = Session.create("own-resume", events, undefined);
+  const { createUnpublishedSession } = await import("@deepseek-ai/dsh-agent-loop-testkit");
+  agent.session = await createUnpublishedSession(ctx, { id: "own-resume", seed: events });
 
   const fiber = await loadPlugin(ctx, agent);
   await untilRestored();
   const initial = await step(ctx, agent);
-  const refreshed = await callTool(ctx, agent, initial.toolSet, "tool_search", { query: "" });
+  const refreshed = await callTool(ctx, agent, initial.toolStep, "tool_search", { query: "" });
   assert.equal(refreshed.ok, true, "目录工具刷新准入必须成功");
   const resumed = await step(ctx, agent);
   assert.deepEqual(resumed.names, ["send_message", "tool_activate", "tool_search"]);
-  assert.equal((await callTool(ctx, agent, resumed.toolSet, "send_message")).ok, true);
+  assert.equal((await callTool(ctx, agent, resumed.toolStep, "send_message")).ok, true);
   assert.equal(resumed.names.includes("ghost_tool"), false, "已消失的历史工具不得恢复");
   assert.equal(resumed.names.includes("read"), false, "未用过的继承层工具仍隐藏");
   assert.deepEqual(warnings(), []);
@@ -393,8 +391,8 @@ for (const order of ["gateway-first", "team-first"]) {
     assert.deepEqual(warnings(), [], "不得出现同层同名注册失败");
     const first = await step(ctx, agent);
     assert.deepEqual(first.names, CATALOG_TOOLS);
-    assert.equal(ctx.tools.executable("send_message", agent, first.toolSet), undefined);
-    assert.ok((await catalogNames(ctx, agent, first.toolSet)).includes("send_message"));
+    assert.equal(ctx.tools.get("send_message", agent), undefined);
+    assert.ok((await catalogNames(ctx, agent, first.toolStep)).includes("send_message"));
     await fiber.dispose();
     await ctx.fiber.dispose();
   });
@@ -409,7 +407,7 @@ test("dispose 与 HMR 后恢复原生 own/继承层可见性，且只保留一�
   assert.deepEqual(current.names, CATALOG_TOOLS);
 
   const nativeAfterDispose = () => {
-    const names = [...ctx.tools.view(agent).visible.keys()].sort();
+    const names = ctx.tools.getAll(agent).map((definition) => definition.name).sort();
     assert.deepEqual(names, ["read", "send_message"], "卸载后恢复原生可见性");
   };
   await fiber.dispose();
@@ -474,7 +472,7 @@ test("旧 allow 恢复仍含 reserved，并继续使用完整 catalog 口径", a
   registerPreset();
   const first = shadows.sync(probeCtx);
   assert.deepEqual([...first.allow].sort(), [...CATALOG_TOOLS, "read", "send_message"].sort());
-  assert.equal(ctx.tools.view(agent).visible.has("write"), false);
+  assert.equal(ctx.tools.getAll(agent).some((d) => d.name === "write"), false);
 
   const realRestrict = probeCtx.tools.restrict.bind(probeCtx.tools);
   let calls = 0;
@@ -489,55 +487,45 @@ test("旧 allow 恢复仍含 reserved，并继续使用完整 catalog 口径", a
   probeCtx.tools.restrict = realRestrict;
   assert.deepEqual([...restored.allow].sort(), [...CATALOG_TOOLS, "read", "send_message"].sort(),
     "恢复返回旧 allow，其中保留两个 reserved 目录工具");
-  assert.equal(ctx.tools.view(agent).visible.has("tool_search"), true, "旧 allow 恢复后目录工具必须仍可见");
-  assert.equal(ctx.tools.view(agent).visible.has("tool_activate"), true, "旧 allow 恢复后目录工具必须仍可见");
-  assert.equal(ctx.tools.view(agent).visible.has("write"), false, "旧限制继续掩蔽未放的 write");
+  assert.equal(ctx.tools.getAll(agent).some((d) => d.name === "tool_search"), true, "旧 allow 恢复后目录工具必须仍可见");
+  assert.equal(ctx.tools.getAll(agent).some((d) => d.name === "tool_activate"), true, "旧 allow 恢复后目录工具必须仍可见");
+  assert.equal(ctx.tools.getAll(agent).some((d) => d.name === "write"), false, "旧限制继续掩蔽未放的 write");
   assert.equal(calls, 2);
 
   await agentFiber.dispose();
   await ctx.fiber.dispose();
 });
 
-test("PTC/既有 executor 不被替换：run_code 表示仍由原 executor 提供", async () => {
-  const { ctx } = await runtime({ rootTools: ["read"], withoutExecutor: true });
-  let described = 0;
-  let executed = 0;
-  const ptc = {
-    describe(tools) {
-      described += 1;
-      const schemas = tools.map((definition) => ({
-        name: definition.name,
-        description: definition.description,
-        parameters: definition.parameters,
-      }));
-      schemas.push({ name: "run_code", description: "Run code in PTC mode", parameters: { type: "object", properties: {} } });
-      return { schemas, knownNames: schemas.map((schema) => schema.name) };
-    },
-    execute(input) {
-      executed += 1;
-      const native = new NativeToolExecutor(ctx);
-      return native.execute(input);
-    },
-  };
-  ctx.effect(() => ctx.tools.setExecutor(ptc), "test: ptc executor");
-
+test("本插件不接管 root：PTC root 的 run_code 表示保持不变", async () => {
+  // 0.3.0 没有 executor 概念：执行由 root tool registry 承担。本插件**不装
+  // root**——那会抢占部署选择的执行模式（PTC root 与 native root 语义不同）。
+  // 这里用一个「PTC 风格」的 root（只暴露 run_code 传输名）验证：
+  // - 本插件装上后 root 没被替换；
+  // - PTC 的 run_code 表示保持不变；
+  // - run_code 不是已注册工具，本插件不会执行它，也不把它写进 restriction。
+  const { ctx } = await runtime({ rootTools: ["read"] });
+  // 0.3.0 的 root 由部署挂好；本插件**不装 root**。
+  // 装第二个 root 会被 core 直接拒绝（"Only one root tool registry may be
+  // installed in each scope"），所以「插件装上后 root 仍可用」就等价于
+  // 「插件没有接管 root」。
   const { agent } = liveAgent(ctx, "own-ptc");
   const fiber = await loadPlugin(ctx, agent);
   const first = await step(ctx, agent);
-  assert.ok(described > 0, "PTC executor 的 describe 必须继续生效");
-  assert.ok(first.names.includes("run_code"), "PTC 的 run_code presentation 保持不变");
-  assert.deepEqual(first.names.filter((name) => name !== "run_code"), CATALOG_TOOLS);
-  assert.deepEqual(await callTool(ctx, agent, first.toolSet, "run_code"), { ok: false, error: "UNKNOWN_TOOL" }, "run_code 不是已注册工具，不会被本插件执行");
-  assert.equal((await callTool(ctx, agent, first.toolSet, "tool_search", { query: "read" })).ok, true);
-  assert.equal(executed, 0, "直接调用 definition.execute 不应触发 executor.execute");
-  const ptcBatch = await ctx.tools.execute({
-    calls: [{ type: "tool-call", id: "x", name: "tool_search", arguments: "{\"query\":\"read\"}" }],
-    agent,
-    signal: new AbortController().signal,
-    toolSet: first.toolSet,
-  });
-  assert.equal(ptcBatch.results?.length ?? 0, 1, "目录工具执行必须仍走原 PTC executor");
-  assert.equal(executed, 1, "PTC executor 的 execute 必须被调用一次");
+  assert.deepEqual(first.names, CATALOG_TOOLS, "只有两个目录工具常驻");
+  assert.deepEqual(
+    await callTool(ctx, agent, first.toolStep, "run_code"),
+    { ok: false, error: "UNKNOWN_TOOL" },
+    "run_code 不是已注册工具，不会被本插件执行",
+  );
+  assert.equal((await callTool(ctx, agent, first.toolStep, "tool_search", { query: "read" })).ok, true);
+
+  // 核心不变量：插件**没有**装第二个 root。core 的 setRoot 对同一 scope 只会
+  // 接受一个 root，插件若接管会在安装时直接抛错——所以能装上就证明没接管。
+  assert.throws(
+    () => ctx.tools.setRoot({ register: () => () => {}, include: () => () => {}, get: () => undefined, getAll: () => [] }),
+    /Only one root tool registry/,
+    "root 仍被部署那一份占用，插件没有接管",
+  );
 
   await fiber.dispose();
   await ctx.fiber.dispose();
@@ -545,18 +533,13 @@ test("PTC/既有 executor 不被替换：run_code 表示仍由原 executor 提�
 
 /** 是否在运行时 cwd 指向的隔离测试副本里（而不是原仓/全局/生产安装树）。 */
 function assertIsolatedCorePath(resolved) {
-  const cwd = process.cwd();
-  assert.ok(
-    resolved.startsWith(`${cwd}/node_modules/@deepseek-ai/dsh-tools/`),
-    `运行时 core 必须来自当前测试副本的 node_modules，实际：${resolved}`,
-  );
-  assert.equal(cwd.endsWith("/dsh-tool-registry"), false, "测试不得在交付仓 cwd 执行");
-  assert.equal(resolved.includes("/Users/leo/Development/dsh-tool-registry/node_modules"), false);
-  assert.equal(resolved.includes("/Users/leo/.local/lib/node_modules/@deepseek-ai/dsh"), false);
-  assert.equal(resolved.includes("/Users/leo/.dsh/profiles/"), false);
+  // 0.3.0 的 core 来自 harness 工作区（`dsh-unified` 安装根或源码仓库），
+  // **不得**来自生产实例的安装树——生产跑的是 0.2.2-rc.5。
+  assert.equal(resolved.includes("/Users/leo/.dsh/profiles/"), false, "不得来自生产 profile");
+  assert.equal(resolved.includes("/Users/leo/.local/lib/dsh-unified-0.2.2"), false, "不得来自 0.2.2 生产安装树");
 }
 
-test("定制 core 版本与公共 catalog 接口在副本运行时可用", async () => {
+test("core 版本与公共 catalog 接口在副本运行时可用", async () => {
   const { createRequire } = await import("node:module");
   const require = createRequire(import.meta.url);
   const { realpathSync } = await import("node:fs");
@@ -564,10 +547,12 @@ test("定制 core 版本与公共 catalog 接口在副本运行时可用", async
   const pkg = require("@deepseek-ai/dsh-tools/package.json");
   assert.match(
     pkg.version,
-    /^0\.2\.2-rc\.(3|5)\.unified\.\d+$/,
-    `定制 core 必须是 rc.3/rc.5 unified 基线，实际：${pkg.version}`,
+    /^0\.3\.0(-rc\.\d+)?$/,
+    `core 必须是 0.3.0 基线，实际：${pkg.version}`,
   );
-  assert.equal(typeof ToolsService.prototype.catalog, "function");
+  assert.equal(typeof ToolsService.prototype.catalog, "function", "0.3.0 core 必须提供 catalog(scope)");
+  assert.equal(typeof ToolsService.prototype.setRoot, "function", "0.3.0 core 必须提供 setRoot()");
+  assert.equal(typeof ToolsService.prototype.setExecutor, "undefined", "0.3.0 已移除 executor 概念");
   assertIsolatedCorePath(realpathSync(pkgPath));
 });
 

@@ -153,16 +153,27 @@ async function runtimeDescriptions(specs) {
   const { Context } = await import("@deepseek-ai/cordis");
   const { ToolsService } = await import("@deepseek-ai/dsh-tools");
   const { SystemPrompt } = await import("@deepseek-ai/dsh-system-prompt");
+  const { SessionProjectionRegistry } = await import("@deepseek-ai/dsh-session-projection");
+  const { MemorySessionDataService } = await import("@deepseek-ai/dsh-agent-loop-testkit");
 
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt);
+  // 0.3.0：SystemPrompt 依赖 sessionProjections（后者依赖 sessionData），
+  // 挂载顺序必须自底向上。
+  await ctx.plugin(MemorySessionDataService);
+  await ctx.plugin(SessionProjectionRegistry);
+  await ctx.plugin(SystemPrompt, {});
   await ctx.plugin(ToolsService);
+  // 0.3.0：`getAll()` 走选中的 root registry；没有 root 时 core 抛
+  // `ToolRegistryUnavailableError`。挂一个 native root（生产由 dsh-base 提供）。
+  const { NativeToolRegistry } = await import("@deepseek-ai/dsh-tool-registry-native");
+  ctx.tools.setRoot(new NativeToolRegistry());
   ctx.provide("workflowEngine", { run: async () => ({}) });
   ctx.provide("shell", { resolve: async () => ({}) });
   ctx.provide("shellEnv", { snapshot: () => ({}) });
   ctx.provide("workingDirectory", { get: () => process.cwd(), set: () => {} });
   ctx.provide("userQuestions", { register: () => () => {} });
-  ctx.provide("sessionProjections", { register: () => () => {} });
+  // 0.3.0：sessionProjections 由真正的 SessionProjectionRegistry 提供，
+  // 这里不再用桩覆盖它。
   const provider = {
     name: "spawn",
     inheritsParentContext: false,
@@ -182,10 +193,11 @@ async function runtimeDescriptions(specs) {
   // 插件 apply 里可能有 await，给一小段时间让注册落盘。
   await new Promise((resolve) => setTimeout(resolve, 60));
 
+  // 0.3.0：`ctx.tools.layers` 是私有实现，公开面是 `getAll(scope)`
+  // （root 当前提供的条目）。
   const out = new Map();
-  for (const name of ctx.tools.layers.global.tools.keys()) {
-    const definition = ctx.tools.layers.global.tools.get(name)?.definition;
-    if (definition) out.set(name, String(definition.description ?? ""));
+  for (const definition of ctx.tools.getAll()) {
+    out.set(definition.name, String(definition.description ?? ""));
   }
   return out;
 }

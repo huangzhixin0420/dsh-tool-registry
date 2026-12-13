@@ -1,16 +1,23 @@
 /**
- * Executor 自动检测与 resume 激活恢复的行为测试（Task 3）。
+ * 执行根（root tool registry）适配与 resume 激活恢复的行为测试。
  *
- * 全部用真实 Cordis / DSH 服务驱动，不读生产会话：
- * - `ToolsService` + `SystemPrompt` + `Session` 铸最小 runtime；
- * - executor 检测口径来自 spike（`llm-free-evidence/spike-executor-resume-output.txt`）：
- *   · agent scope 无 executor 时 resolve/assemble/execute 都抛
- *     `ToolExecutorUnavailableError` —— 目录工具自身也执行不了；
- *   · 生产 root（dsh-base patch）常驻 native executor，所以「链上已有可用 executor」
- *     是常态，本插件默认不得接管；
- *   · 同 scope 第二个 executor 抛 `Only one tool executor may be registered in each scope`。
- * - resume 数据源来自 spike S2：session 事件 `tool/call` 的 `data.name` 是可靠的历史
- *   调用名（`dsh-tools/lib/pipeline.js:188` 的 append 形状）。
+ * ## 0.3.0 的形态
+ *
+ * 0.2.2 的执行链是「executor」：插件要自己探测链上有没有 executor、没有就补一个
+ * delegate，还要防「同 scope 第二个 executor」的槽位竞争。0.3.0 把 executor 概念
+ * 整个删掉了：
+ *
+ * - 执行由 **root tool registry** 承担（`ctx.tools.setRoot(registry)`），默认是
+ *   `@deepseek-ai/dsh-tool-registry-native`，`dsh-base` 已经挂好；
+ * - 插件**不接管** root——接管会抢占部署选择的执行模式（PTC root 与 native root
+ *   语义不同），那是部署的决定；
+ * - 因此 `lib/executor.js` 只剩一个**只读探测**（`detectRootAvailable`），
+ *   不再安装任何东西。
+ *
+ * 本文件固定两件事：
+ * - root 可用性探测的行为（有 root → 可用；无 root → 不可用且不抛）；
+ * - `restoreActivated` 的恢复语义（只恢复仍存在且受管的名字；任何异常都只
+ *   警告、不 reject）。
  */
 
 import { test } from "node:test";
@@ -19,11 +26,14 @@ import assert from "node:assert/strict";
 import { Context } from "@deepseek-ai/cordis";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
-import { Session } from "@deepseek-ai/dsh-session";
+import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
+import { PersistedSessionDataService } from "@deepseek-ai/dsh-session-data-persisted";
+import { createUnpublishedSession } from "@deepseek-ai/dsh-agent-loop-testkit";
+import { MemorySessionDataService } from "@deepseek-ai/dsh-agent-loop-testkit";
 import { createScope } from "@deepseek-ai/dsh-scope";
-import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
+import { ToolStep } from "@deepseek-ai/dsh-tools/pipeline";
 
-import { installExecutor } from "../lib/executor.js";
+import { detectRootAvailable } from "../lib/executor.js";
 import { restoreActivated } from "../lib/activation-history.js";
 
 const CATALOG_TOOLS = ["tool_activate", "tool_search"];
@@ -42,12 +52,14 @@ function makeTool(name, description = `tool ${name}`) {
 /**
  * 铸一个最小 runtime：root + agent scope（真实 createScope）。
  * @param {object} [options] - 选项。
- * @param {boolean} [options.rootExecutor] - root 是否常驻 native executor（生产默认）。
+ * @param {boolean} [options.withRoot] - 是否挂 native root（生产默认 true）。
  * @returns {Promise<{ctx: Context, scopeCtx: object, agent: object, logs: string[]}>} runtime。
  */
 async function runtime(options = {}) {
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt);
+  await ctx.plugin(MemorySessionDataService);
+  await ctx.plugin(SessionProjectionRegistry);
+  await ctx.plugin(SystemPrompt, {});
   await ctx.plugin(ToolsService);
   /** @type {string[]} */
   const logs = [];
@@ -66,23 +78,20 @@ async function runtime(options = {}) {
     },
   });
   await scope.ctx.fiber;
-  if (options.rootExecutor !== false) {
-    // 模拟 dsh-base：root 常驻 native executor。
-    const rootExecutor = new NativeToolExecutor(ctx);
-    ctx.effect(() => ctx.tools.setExecutor({
-      describe: (visible) => rootExecutor.describe(visible),
-      execute: (input) => rootExecutor.execute(input),
-    }), "spike: root executor");
+  if (options.withRoot !== false) {
+    // 模拟 dsh-base：root 常驻 native root registry。
+    const { NativeToolRegistry } = await import("@deepseek-ai/dsh-tool-registry-native");
+    ctx.tools.setRoot(new NativeToolRegistry());
   }
   return { ctx, scopeCtx, agent, logs };
 }
 
-/** 步进一次（resolve → assemble），返回模型可见工具名。 */
+/** 步进一次（ToolStep.capture → assemble），返回模型可见工具名。 */
 async function step(ctx, agent) {
   const signal = new AbortController().signal;
-  const toolSet = await ctx.tools.resolve({ agent, modelSelection: {}, signal });
-  const assembly = await ctx.systemPrompt.assemble({ agent, scope: agent, modelSelection: {}, toolSet });
-  return { names: assembly.tools.map((tool) => tool.name).sort(), toolSet };
+  const toolStep = ToolStep.capture(ctx.tools, agent);
+  const assembly = await ctx.systemPrompt.assemble({ agent, scope: agent, modelSelection: {}, toolStep });
+  return { names: assembly.tools.map((tool) => tool.name).sort(), toolStep };
 }
 
 /** 按真实 pipeline 形状铸一段含历史工具调用的 session 种子。 */
@@ -125,113 +134,47 @@ function seedEvents(calls) {
 }
 
 // ============================================================
-// 1. installExecutor：默认不接管，链上无 executor 才装最小 delegate
+// 1. detectRootAvailable：只读探测，不接管 root
 // ============================================================
 
-test("root 已有 executor 时不安装 delegate，不改变其调用", async () => {
-  const { ctx, scopeCtx, agent, logs } = await runtime();
-  let delegateCalls = 0;
-  const disposer = installExecutor({
-    tools: ctx.tools,
-    logger: ctx.logger,
-    scope: scopeCtx,
-    createDelegate: () => {
-      delegateCalls += 1;
-      throw new Error("chain has an executor: delegate must not be created");
-    },
-  });
+test("root 在位时探测为可用，且不改变任何执行路径", async () => {
+  const { ctx, agent } = await runtime();
+  assert.equal(detectRootAvailable({ tools: ctx.tools, logger: ctx.logger }), true, "有 root 时必须探测为可用");
 
-  assert.equal(typeof disposer, "function", "无操作也必须是可安全调用的 disposer");
-  disposer();
-  assert.equal(delegateCalls, 0, "链上已有 executor 时绝不能创建 delegate");
-  assert.equal(logs.some((line) => line.includes("dsh-tool-registry") && line.includes("executor")), true,
-    "跳过决定应留可观察痕迹（debug 级别，不进 warn）");
-
-  // 生产语义：模型可见集与执行都走 root executor，行为不变。
+  // 生产语义：模型可见集与执行都走 root，行为不变。
   const { names } = await step(ctx, agent);
-  assert.deepEqual(names, ["bash", "read"], "root executor 常驻时可见集就是全部注册工具");
-  const batch = await ctx.tools.execute({ calls: [{ id: "x", name: "read", arguments: {} }], agent, signal: new AbortController().signal });
+  assert.deepEqual(names, ["bash", "read"], "root 在位时可见集就是全部注册工具");
+  const batch = await ctx.tools.execute({
+    calls: [{ type: "tool-call", id: "x", name: "read", arguments: "{}" }],
+    agent,
+    signal: new AbortController().signal,
+  });
   assert.equal(batch.results?.length ?? 0, 1, "执行链不变");
 
   await ctx.fiber.dispose();
 });
 
-test("scoped 已被第三方占用 executor 时不接管", async () => {
-  const { ctx, scopeCtx, agent } = await runtime();
-  // 第三方先占 agent scope 的 executor 槽位。
-  const thirdParty = new NativeToolExecutor(scopeCtx);
-  let thirdPartyCalls = 0;
-  scopeCtx.effect(() => scopeCtx.tools.setExecutor({
-    describe: (visible) => thirdParty.describe(visible),
-    execute: (input) => {
-      thirdPartyCalls += 1;
-      return thirdParty.execute(input);
-    },
-  }), "third-party executor");
-
-  let delegateCreated = false;
-  const disposer = installExecutor({
-    tools: ctx.tools,
-    logger: ctx.logger,
-    scope: scopeCtx,
-    createDelegate: () => {
-      delegateCreated = true;
-      return new NativeToolExecutor(scopeCtx);
-    },
-  });
-
-  assert.equal(delegateCreated, false, "scoped 槽位被占时不得创建 delegate");
-  await ctx.tools.execute({ calls: [{ id: "x", name: "read", arguments: {} }], agent, signal: new AbortController().signal });
-  assert.equal(thirdPartyCalls, 1, "第三方 executor 的调用路径不得被改变");
-  disposer?.();
+test("root 缺失时探测为不可用，但只记 debug 痕迹、不抛错", async () => {
+  const { ctx, logs } = await runtime({ withRoot: false });
+  assert.equal(detectRootAvailable({ tools: ctx.tools, logger: ctx.logger }), false, "无 root 时必须探测为不可用");
+  assert.equal(
+    logs.some((line) => line.includes("dsh-tool-registry") && line.includes("工具根")),
+    true,
+    "缺 root 应留一条可观察痕迹（debug 级别，不进 warn）",
+  );
+  assert.equal(
+    logs.some((line) => line.startsWith("warn") && line.includes("dsh-tool-registry")),
+    false,
+    "缺 root 不是插件故障，不得刷 warn",
+  );
 
   await ctx.fiber.dispose();
 });
 
-test("链上无 executor 时安装 delegate，目录工具可执行；卸载精确释放", async () => {
-  const { ctx, scopeCtx, agent, logs } = await runtime({ rootExecutor: false });
-  const delegate = new NativeToolExecutor(scopeCtx);
-  let delegateExecutes = 0;
-  const disposer = installExecutor({
-    tools: ctx.tools,
-    logger: ctx.logger,
-    scope: scopeCtx,
-    createDelegate: () => ({
-      describe: (visible) => delegate.describe(visible),
-      execute: (input) => {
-        delegateExecutes += 1;
-        return delegate.execute(input);
-      },
-    }),
-  });
-
-  assert.equal(typeof disposer, "function", "安装成功必须返回精确 disposer");
-  // 补 delegate 是链上断裂的**罕见恢复路径**：一条明确 warn 留痕（不会在常规
-  // 生产刷屏——生产 root 常驻 executor，走的是上面测试固定的 debug 路径）。
-  assert.equal(
-    logs.some((line) => line.startsWith("warn") && line.includes("dsh-tool-registry") && line.includes("delegate")),
-    true,
-    "链上无 executor 补 delegate 必须留一条明确 warn",
-  );
-  // 之前这里抛 ToolExecutorUnavailableError：目录工具连 schema 都渲染不出来。
-  const { names, toolSet } = await step(ctx, agent);
-  assert.deepEqual(names, ["bash", "read"], "delegate 就位后 resolve/assemble 不再抛");
-  const batch = await ctx.tools.execute({ calls: [{ id: "x", name: "read", arguments: {} }], agent, signal: new AbortController().signal, toolSet });
-  assert.equal(batch.results?.length ?? 0, 1, "目录工具与原生工具都要能执行");
-  assert.equal(delegateExecutes, 1, "执行必须经过本插件 delegate");
-
-  // 卸载精确释放：重装不再撞槽位。
-  disposer();
-  const again = installExecutor({
-    tools: ctx.tools,
-    logger: ctx.logger,
-    scope: scopeCtx,
-    createDelegate: () => new NativeToolExecutor(scopeCtx),
-  });
-  assert.equal(typeof again, "function", "卸载后槽位已释放，重装应成功");
-
-  again();
-  await ctx.fiber.dispose();
+test("tools 服务缺失或形状不符时探测为不可用且不抛错", () => {
+  assert.equal(detectRootAvailable({ tools: undefined }), false);
+  assert.equal(detectRootAvailable({ tools: {} }), false);
+  assert.equal(detectRootAvailable({ tools: { getAll: () => { throw new Error("boom"); } } }), false);
 });
 
 // ============================================================
@@ -239,20 +182,10 @@ test("链上无 executor 时安装 delegate，目录工具可执行；卸载精�
 // ============================================================
 
 test("resume 恢复历史已用且受管的工具，消失的名字被忽略", async () => {
-  const { ctx, scopeCtx, agent } = await runtime({ rootExecutor: false });
-  const delegate = new NativeToolExecutor(scopeCtx);
-  const disposer = installExecutor({
-    tools: ctx.tools,
-    logger: ctx.logger,
-    scope: scopeCtx,
-    createDelegate: () => ({
-      describe: (visible) => delegate.describe(visible),
-      execute: (input) => delegate.execute(input),
-    }),
-  });
+  const { ctx, agent } = await runtime();
 
   // 历史调用过 read（仍受管）与 ghost（已下线，不在目录里）。
-  agent.session = Session.create(agent.id, seedEvents(["read", "ghost"]), undefined);
+  agent.session = await createUnpublishedSession(ctx, { id: agent.id, seed: seedEvents(["read", "ghost"]) });
   const activated = new Set();
   // isManaged 由调用方（网关）用目录受管名集合判定：ghost 不在目录里。
   const managed = new Set(["read", "bash"]);
@@ -260,14 +193,12 @@ test("resume 恢复历史已用且受管的工具，消失的名字被忽略", a
   await restoreActivated(agent, activated, (name) => managed.has(name), ctx.logger);
 
   assert.deepEqual([...activated].sort(), ["read"], "只有仍存在且受管的名字进 activated");
-  assert.equal(typeof disposer, "function", "无害路径不抛");
 
-  disposer();
   await ctx.fiber.dispose();
 });
 
 test("历史读取失败只警告，不阻断创建", async () => {
-  const { ctx, scopeCtx, agent, logs } = await runtime({ rootExecutor: false });
+  const { ctx, agent, logs } = await runtime();
   const activated = new Set();
   const brokenAgent = {
     id: agent.id,
@@ -290,9 +221,9 @@ test("历史读取失败只警告，不阻断创建", async () => {
 });
 
 test("isManaged 过滤：目录工具自身与未受管名字不恢复", async () => {
-  const { ctx, agent } = await runtime({ rootExecutor: false });
+  const { ctx, agent } = await runtime();
   // 目录工具名出现在历史里（模型调过 tool_search）也不得恢复成受管激活。
-  agent.session = Session.create(agent.id, seedEvents(["tool_search", "read"]), undefined);
+  agent.session = await createUnpublishedSession(ctx, { id: agent.id, seed: seedEvents(["tool_search", "read"]) });
   const activated = new Set();
   const reserved = new Set(CATALOG_TOOLS);
 
@@ -309,11 +240,11 @@ test("isManaged 过滤：目录工具自身与未受管名字不恢复", async (
 });
 
 test("isManaged 抛错只警告，不 reject、不阻断创建", async () => {
-  const { ctx, scopeCtx, agent, logs } = await runtime({ rootExecutor: false });
+  const { ctx, agent, logs } = await runtime();
   // 真实场景：isManaged 是 shadows.managedNames().includes(name)，内部走
-  // tools.view()/originalDefinition()，工具 description 可能是 getter——抛错
-  // 必须与「历史读取失败」同口径：只警告、降级为空集，绝不 reject。
-  agent.session = Session.create(agent.id, seedEvents(["read", "bash"]), undefined);
+  // tools.catalog()，工具 description 可能是 getter——抛错必须与「历史读取
+  // 失败」同口径：只警告、降级为空集，绝不 reject。
+  agent.session = await createUnpublishedSession(ctx, { id: agent.id, seed: seedEvents(["read", "bash"]) });
   const activated = new Set();
   let calls = 0;
   const brokenManaged = (name) => {
@@ -339,7 +270,7 @@ test("isManaged 抛错只警告，不 reject、不阻断创建", async () => {
 });
 
 test("降级警告自身抛错也不得让 restoreActivated reject", async () => {
-  const { ctx, agent } = await runtime({ rootExecutor: false });
+  const { ctx, agent } = await runtime();
   // 极端路径：历史读取抛错后，连 logger.warn 自己也抛错（logger 故障/代理异常）。
   // 本函数对调用方的契约是**永不 reject**——warn 抛错若逃逸，会变成未处理
   // 拒绝，直接违反 --unhandled-rejections=strict 的全套测试模式。

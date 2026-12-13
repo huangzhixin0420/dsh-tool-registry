@@ -108,6 +108,9 @@ import assert from "node:assert/strict";
 import { mock } from "node:test";
 import { Context } from "@deepseek-ai/cordis";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
+import { patchToolsCompat } from "./helpers/runtime-030.js";
+import * as NativeToolRegistry from "@deepseek-ai/dsh-tool-registry-native";
+import { MemorySessionDataService } from "@deepseek-ai/dsh-agent-loop-testkit";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
 import AgentRegistry from "@deepseek-ai/dsh-agent";
@@ -168,9 +171,16 @@ test("zero vector access", async (t) => {
   const { apply, name, inject } = await import(spec("/index.js") + "?vector-off=1");
   const ctx = new Context();
   provideWebServices(ctx);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(ToolsService);
+  await ctx.plugin(MemorySessionDataService);
+
   await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
+  await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   await ctx.plugin(AgentRegistry);
   const logs = [];
   ctx.logger.exporter({ colors: 0, export: (message) => logs.push(message) });
@@ -229,9 +239,16 @@ test("unconfigured vector", async (t) => {
   const { apply, name, inject } = await import(spec("/index.js") + "?vector-unconfigured=1");
   const ctx = new Context();
   provideWebServices(ctx);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(ToolsService);
+  await ctx.plugin(MemorySessionDataService);
+
   await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
+  await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   await ctx.plugin(AgentRegistry);
   const logs = [];
   ctx.logger.exporter({ colors: 0, export: (message) => logs.push(message) });
@@ -279,9 +296,16 @@ test("vector runtime lifecycle", async (t) => {
   const { apply, name, inject } = await import(spec("/index.js") + "?vector-on=1");
   const ctx = new Context();
   provideWebServices(ctx);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(ToolsService);
+  await ctx.plugin(MemorySessionDataService);
+
   await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
+  await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   await ctx.plugin(AgentRegistry);
   ctx.tools.register({ name: "read", description: "Read a file.", parameters: { type: "object", properties: {} }, output: { schema: { type: "object" }, render: () => [] }, execute: async () => ({}) });
   const agents = ["on-1", "on-2"].map((id) => {
@@ -354,9 +378,16 @@ test("real loader hot reload", async (t) => {
   // 真实 Cordis 根 + 真实 DSH 服务（custom core），再挂真实 Loader。
   const ctx = new Context();
   provideWebServices(ctx);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(ToolsService);
+  await ctx.plugin(MemorySessionDataService);
+
   await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
+  await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   await ctx.plugin(AgentRegistry);
   const logs = [];
   ctx.logger.exporter({ colors: 0, export: (message) => logs.push(message) });

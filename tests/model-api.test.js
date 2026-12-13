@@ -1,6 +1,12 @@
 /**
- * 0.7.0 模型下载 API：官方 webServer.register 同源路由 + connection 鉴权，
+ * 0.7.0 模型下载 API：官方 webServer.register 同源路由 + **路由级鉴权**，
  * 只接受内置 preset id，拒绝 URL/路径/额外字段，状态可序列化。
+ *
+ * 0.3.0 的鉴权口径：`ctx.webServer.register({ auth: "required", ... })`——
+ * web server 在派发路由前跑 `webserver/authorize` 拿到准入决定，**未准入的
+ * 请求不会进入 handler**。0.2.2 的 `ctx.connection.requestRejection()` 已移除。
+ * 本文件的假 web server 按同款语义实现：`auth: "required"` 的路由只接受带
+ * 鉴权头的请求，其余一律 401。
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -35,24 +41,30 @@ function makeManager(overrides = {}) {
   };
 }
 
-async function startApi(connection = { requestRejection: (req) => (req.headers["x-dsh-auth"] === "ok" ? undefined : 401) }, manager = makeManager()) {
+async function startApi(manager = makeManager()) {
   const routes = new Map();
   const webServer = {
     register(route) {
-      routes.set(route.path, route.handler);
+      routes.set(route.path, route);
       return () => routes.delete(route.path);
     },
   };
-  const dispose = registerModelApi({ webServer, connection, manager });
+  const dispose = registerModelApi({ webServer, manager });
   const server = http.createServer(async (req, res) => {
     const pathname = new URL(req.url, "http://local").pathname;
-    const handler = routes.get(pathname);
-    if (handler === undefined) {
+    const route = routes.get(pathname);
+    if (route === undefined) {
       res.statusCode = 404;
       res.end();
       return;
     }
-    try { await handler(req, res); } catch { res.statusCode = 500; res.end(); }
+    // 0.3.0 的路由级鉴权：未准入的请求不会进入 handler。
+    if (route.auth === "required" && req.headers["x-dsh-auth"] !== "ok") {
+      res.statusCode = 401;
+      res.end();
+      return;
+    }
+    try { await route.handler(req, res); } catch { res.statusCode = 500; res.end(); }
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
@@ -144,7 +156,7 @@ test("取消与维度自检 API：成功/不通过分别返回 200/422，且不�
   }
 });
 
-test("API 方法/Content-Type 边界与未就绪 connection 拒绝", async () => {
+test("API 方法/Content-Type 边界；未准入请求一律 401 且不进入 handler", async () => {
   const api = await startApi();
   try {
     const wrongMethod = await api.request(MODEL_API_PATHS.status, { method: "POST", body: {} });
@@ -156,11 +168,16 @@ test("API 方法/Content-Type 边界与未就绪 connection 拒绝", async () =>
   } finally {
     await api.close();
   }
-  const noConnection = await startApi(null);
+
+  // 0.3.0：鉴权是**路由级**的（`auth: "required"`），未准入的请求由 web
+  // server 直接挡掉，不会进入 handler——因此不需要「connection 不可用 → 503」
+  // 这条分支了（0.3.0 没有 connection.requestRejection）。
+  const denied = await startApi();
   try {
-    const response = await noConnection.request(MODEL_API_PATHS.status);
-    assert.equal(response.status, 503);
+    const unauthenticated = await denied.request(MODEL_API_PATHS.status, { auth: false });
+    assert.equal(unauthenticated.status, 401, "未准入请求必须 401");
+    assert.equal(denied.manager.calls.length, 0, "未准入请求不得触达 handler（不产生任何副作用）");
   } finally {
-    await noConnection.close();
+    await denied.close();
   }
 });

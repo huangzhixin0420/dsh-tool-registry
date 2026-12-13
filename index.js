@@ -92,22 +92,31 @@
  * 并记去重告警：`tool_search` 不会因向量链路失败而整体失败。公开返回结构
  * （`hits/total/offset/nextOffset`）与命中字段完全不变。
  *
- * 源码核实（定制 core 0.2.2-rc.3.unified.1 / .unified.2 与 0.2.2-rc.5.unified.1）：
- * - `catalog(scope)` 返回近者覆盖后的注册全集；unified.2 起投影为模型可见字段
- *   （`name` / `description` / `parameters`，不含执行与展示回调，`parameters`
- *   是深拷贝），因此 schema 检索读到的就是模型会看到的参数形状；
- *   `restrict({ includeOwn: true })` 对继承层取交集并过滤本 scope 的 own 注册，
- *   而 `view()` 仍是可见性与执行的唯一准入源；
- * - 步首顺序是 `tools.resolve()` → `systemPrompt.assemble({toolSet})`，`resolve()`
- *   每步按当前注册表重算 admitted 集（`dsh-agent-loop/lib/index.js:673-683`），
- *   所以准入刷新后，下一步的模型可见集随之更新；
- * - `describe()` 无需裁剪：`executor.describe(this.definitions(scope, toolSet))`
- *   拿到的已是 admitted 集合（`dsh-tools/lib/index.js:418-424`）。
+ * 源码核实（DSH 0.3.0 架构）：
+ * - **执行入口换了**：0.2.2 的 `tools.setExecutor({ describe, execute })` 在 0.3.0
+ *   彻底消失。0.3.0 由 root tool registry 承担执行：`ctx.tools.setRoot(registry)`
+ *   装一个 root，root 通过 `include()` 拿到每个 scope 当前可见的注册；模型步骤用
+ *   `ToolStep.capture(tools, agent)` 抓一次声明，`ctx.tools.execute()` 只跑该
+ *   步骤声明过的条目。`@deepseek-ai/dsh-tool-registry-native` 是默认 root，
+ *   `dsh-base` 已经挂好它。**本插件不装 root**——那会抢占部署选择的执行模式。
+ *   因此旧实现里「检测链上有没有 executor、没有就补 delegate」的那层复杂度整体
+ *   消失，见 `lib/executor.js`。
+ * - `catalog(scope)` 返回近者覆盖后的注册全集，**在 restriction 之前**；
+ *   投影为模型可见字段（`name` / `description` / `parameters`，不含执行与
+ *   展示回调，`parameters` 是脱离副本），因此 schema 检索读到的就是模型会看到的
+ *   参数形状。
+ * - `restrict({ includeOwn: true })` 对继承层取交集并过滤本 scope 的 own 注册；
+ *   0.3.0 的 `includeOwn` 是 `ToolRestriction` 的可选字段（默认 `false`），
+ *   开启后 allow 名单可以命名该 scope 自身注册的工具。
+ * - 可见性由 core 的 scope 层模型求值（`visible()`/`names()`/`registered()`），
+ *   执行由 root registry 承担；本插件不访问 `tools.layers` 或手工 scope 链。
  *
- * 官方 core 兜底：`apply()` 在启用后立刻探测 `ctx.tools.catalog` 与
- * `ctx.tools.restrict`（见 {@link assertUnifiedCore}），缺失时直接抛出可读错误。
- * 否则官方 core 上要么在首个会话 `TypeError`，要么 `includeOwn` 被静默忽略、
- * own 层工具漏出准入——后者没有任何报错，最危险。
+ * core 能力守卫：`apply()` 在启用后立刻**实测** core 是否提供
+ * `catalog(scope)` 与 `restrict({ includeOwn: true })`（见
+ * {@link assertUnifiedCore} 与 `lib/core-capabilities.js`），不满足时抛出可读
+ * 错误。之所以必须实测而不是读源码：0.3.0 的 `restrict()` 对未知键不报错，
+ * 不认 `includeOwn` 的 core 会**静默**只门控继承层，own 层工具漏出准入——
+ * 没有异常、没有日志，最危险。
  *
  * 生命周期坑：
  * - 网关必须建在 **agent scope**；root 视图不受影响；
@@ -120,8 +129,8 @@
  */
 
 import { dshHomePath } from "@deepseek-ai/dsh-home-paths";
+import { createScope } from "@deepseek-ai/dsh-scope";
 import z from "@deepseek-ai/schemastery";
-import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { readConfig } from "./lib/catalog.js";
 import { EmbeddingClient } from "./lib/embeddings.js";
@@ -148,7 +157,8 @@ import { DEFAULT_VECTOR_PRESET } from "./lib/vector-presets.js";
 import { MetadataCoordinator } from "./lib/metadata-coordinator.js";
 import { MetadataStore } from "./lib/search-metadata.js";
 import { restoreActivated } from "./lib/activation-history.js";
-import { installExecutor } from "./lib/executor.js";
+import { detectRootAvailable, hasRootRegistry, installExecutor } from "./lib/executor.js";
+import { supportsIncludeOwn, supportsPreRestrictionCatalog } from "./lib/core-capabilities.js";
 import { ShadowRegistry } from "./lib/shadow.js";
 import {
   DEFAULT_LIMIT,
@@ -172,7 +182,7 @@ const ENGLISH_METADATA_FIELDS = Object.freeze(["enKeywords"]);
 export const name = "dsh-tool-registry";
 
 /** 依赖的 DSH 服务。 */
-export const inject = ["agents", "tools", "systemPrompt", "webServer", "connection"];
+export const inject = ["agents", "tools", "systemPrompt", "webServer"];
 
 /** 目录工具自身的名字；它们不参与代理，也不受激活状态影响。 */
 export const CATALOG_TOOL_NAMES = Object.freeze(["tool_search", "tool_activate"]);
@@ -511,20 +521,15 @@ export function installOnAgent(ctx, config, options = {}) {
   // 让会话创建失败；读取失败时 activated 保持为空，模型可重新检索激活。
   restoreActivated(options.agent, activated, (name) => shadows.managedNames().includes(name), ctx.logger);
 
-  // executor 自动检测（Task 3）：默认不接管第三方/部署 executor——
-  // 生产 root 常驻 native executor（dsh-base patch），此时 delegate 会抢走
-  // scoped 选择链上的调用，绝不能装。只有链上确实没有 executor（隔离 spike
-  // 实证：resolve/assemble/execute 全部抛 ToolExecutorUnavailableError）才补
-  // 最小 delegate，否则目录工具连 schema 都渲染不出来。
+  // 0.3.0 没有 executor 槽位这回事了：执行由 root tool registry 承担
+  // （`dsh-base` 默认挂 `@deepseek-ai/dsh-tool-registry-native`），本插件
+  // **不接管** root——接管会抢占部署选择的执行模式（PTC root 与 native root
+  // 语义不同），那是部署的决定，不是按需加载插件的决定。
   //
-  // **顺序很关键**：安装放在下面（两个 register 与首次 `shadows.sync(ctx)`
-  // 全部成功之后）才执行——cordis 的 `ctx.effect` 工厂在 apply 同步栈立即
-  // 运行，所以 effect 的书写位置就是执行位置。
-  // `setExecutor` 的清理只把 `record.executor` 置空，而 `selectExecutor` 沿
-  // scope 链遇到该 record 就 break、**不会回退到 root**
-  // （`dsh-tools/lib/index.js:626-634`，隔离探针实测：释放后
-  // `TOOL_EXECUTOR_UNAVAILABLE` 且 scoped record 仍留在 map 里）。
-  // 因此半途失败绝不能先占这个槽位，否则该会话**永久**不可用。
+  // 准入层仍然需要，载体从 executor 换成了 scope restriction：
+  // `ctx.tools.restrict({ allow, includeOwn: true })` 在 agent scope 上掩蔽
+  // 未激活工具（含该 scope 自身注册的工具），保留目录工具与已激活工具。
+  // 详见 `lib/shadow.js` 与 `lib/executor.js`。
 
   const searchTool = defineTool({
     name: "tool_search",
@@ -719,24 +724,40 @@ export function installOnAgent(ctx, config, options = {}) {
   // 受管工具名），这里的 sync 是安装点的刷新：把掩蔽集对齐当前激活状态。
   shadows.sync(ctx);
 
-  // executor 安装（effect 工厂在 apply 同步栈立即执行）：放在两个 register
-  // 与首次 sync 之后，实际顺序与上面的「顺序很关键」注释及 README 一致——
-  // 注册失败时根本走不到这里，executor 槽位不被占用。
-  ctx.effect(
-    () => installExecutor({
-      tools,
-      logger: ctx.logger,
-      scope: options.agent,
-      createDelegate: () => {
-        const delegate = new NativeToolExecutor(ctx);
-        return {
-          describe: (visible) => delegate.describe(visible),
-          execute: (input) => delegate.execute(input),
-        };
-      },
-    }),
-    "tool-registry: 工具执行委托",
-  );
+  // 执行入口：
+  //
+  // - **0.3.0（root registry 形态）**：执行根由部署选择并挂载（`dsh-base` 默认挂
+  //   `@deepseek-ai/dsh-tool-registry-native`），本插件**不接管** root——接管会
+  //   抢占部署选择的执行模式（PTC root 与 native root 语义不同）。这里只做一次
+  //   只读探测：缺 root 时留一条 debug 痕迹，让目录工具先装上，真正的失败由核心
+  //   在首个会话以 `ToolRegistryUnavailableError` 报出。
+  // - **0.2.2（executor 形态）**：`installExecutor` 沿 scope 链检测链上是否已有
+  //   executor；生产 root 常驻 native executor，默认不接管；链上确实没有时才补
+  //   一个最小 delegate（否则目录工具连 schema 都渲染不出来）。
+  //
+  // 两种形态下准入层都一样：`shadows.sync(ctx)` 的 `restrict({ allow,
+  // includeOwn: true })`。
+  if (hasRootRegistry(tools)) {
+    detectRootAvailable({ tools, logger: ctx.logger });
+  } else {
+    ctx.effect(
+      () => installExecutor({
+        tools,
+        logger: ctx.logger,
+        scope: options.agent,
+        createDelegate: async () => {
+          // 0.2.2 的 native executor：`describe()`/`execute()` 原样投影 admitted 集。
+          const { NativeToolExecutor } = await loadNativeToolExecutor();
+          const delegate = new NativeToolExecutor(ctx);
+          return {
+            describe: (visible) => delegate.describe(visible),
+            execute: (input) => delegate.execute(input),
+          };
+        },
+      }),
+      "tool-registry: 工具执行委托",
+    );
+  }
 
   // 0.7.0：安装/配置热重载后主动把当前目录交给向量协调器，后台立即补索引，
   // 不再等用户下一次 tool_search。vectorSearch=false（未注入协调器）时根本不调用，
@@ -761,10 +782,10 @@ export function installOnAgent(ctx, config, options = {}) {
  * 进程内每个 Agent 的网关记录。
  *
  * 为什么放在模块级 WeakMap 而不是 `apply` 闭包里：同一个 root 可能同时挂着
- * 多个插件实例（重复加载不是不可能的），而网关装在 **agent scope** 上，
- * 一个 scope 只能有一个 tool executor（`tools.setExecutor()` 第二次会抛
- * `Only one tool executor may be registered in each scope`）。只听各实例自己的
- * 闭包，会让第二个实例对同一 Agent 再装一遍，把整条安装链炸掉。
+ * 多个插件实例（重复加载不是不可能的），而网关装在 **agent scope** 上——
+ * 同一个 Agent 上装两份网关会让两个目录工具注册撞名（`tool "tool_search" is
+ * already registered in this scope`）。只听各实例自己的闭包，会让第二个实例
+ * 对同一 Agent 再装一遍，把整条安装链炸掉。
  * WeakMap 以 Agent 本身为键，天然按 Agent 去重，也不阻止 Agent 回收。
  *
  * `owners` 是共享该网关的实例标记：谁先卸载都只交还自己那一份，
@@ -776,27 +797,84 @@ export function installOnAgent(ctx, config, options = {}) {
 const gateways = new WeakMap();
 
 /**
+ * 造一个临时探测 scope：给能力探测一个带 scope 标签的上下文。
+ *
+ * core 的 `restrict()` 在无 scope 的上下文里会直接抛错（那会掩蔽所有
+ * Agent），因此探测必须落在自己的 scope 上。scope 键是一个临时对象，与任何
+ * 生产 Agent 无关；探测完成后立即 dispose。
+ *
+ * @param {object} ctx - 插件 root 上下文（须已注入 `tools`）。
+ * @returns {{ctx: object, dispose: () => void}|undefined} 探测 scope；造不出时为
+ *   undefined（守卫会据此报「能力不可用」）。
+ */
+function createProbeScope(ctx) {
+  try {
+    // `apply()` 的 ctx 本身就是注入了 `tools` 的插件上下文，scope 的 ctx 继承
+    // 铸造者的依赖 API，因此可以直接在这里 mint 探测 scope。
+    const scopeKey = { id: "dsh-tool-registry-capability-probe" };
+    const scope = createScope(ctx, scopeKey);
+    const scopeCtx = scope.ctx;
+    // scope 的 ctx 必须真的能拿到 `tools`：否则探测无法判定，按「不可用」处理。
+    if (scopeCtx?.tools === undefined || scopeCtx?.tools === null) {
+      scope.dispose();
+      return undefined;
+    }
+    return { scopeCtx, scopeKey, dispose: () => { scope.dispose(); } };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 动态取 0.2.2 代际的 `NativeToolExecutor`。
+ *
+ * 0.3.0 已删除 executor 概念，包 `@deepseek-ai/dsh-tool-executor-native` 也不存在
+ * （npm 最高 0.2.3-alpha.2）。这里用**动态 import** 而不是顶层静态 import：静态
+ * import 会在 0.3.0 下直接 `ERR_MODULE_NOT_FOUND`，让插件连加载都做不到。
+ *
+ * 0.3.0 路径永远走不到这个函数（`hasRootRegistry(tools)` 为真时用 root 形态）。
+ *
+ * @returns {Promise<{NativeToolExecutor: new (ctx: object) => object}>} executor 类。
+ */
+async function loadNativeToolExecutor() {
+  const mod = await import("@deepseek-ai/dsh-tool-executor-native");
+  return mod;
+}
+
+/**
  * 启动能力守卫：确认运行时 core 提供统一准入扩展。
  *
- * 只探测能力表面，不比对版本号——定制 core 的 `0.2.2-rc.3.unified.*` 与
- * `0.2.2-rc.5.unified.*` 都提供同一对接口，而官方 core 两者都没有：
- * 官方 core 没有 `catalog()`；`restrict()` 存在但不认 `includeOwn`，会静默
- * 只门控继承层，own 层的 Team/MCP 工具直接漏出准入。
+ * 只探测能力表面，不比对版本号。0.3.0 的 core 提供 `catalog(scope)` 与
+ * `restrict({ allow, includeOwn })`；官方 0.3.0-rc.1 发布包两者都有
+ * `restrict`，但 **没有** `catalog`，且 `restrict` 不认 `includeOwn`——
+ * 那会静默只门控继承层，own 层的 Team/MCP 工具直接漏出准入。
+ *
+ * `includeOwn` 的识别方式是**实测行为**而不是读源码：0.3.0 的 `restrict()`
+ * 对未知键不报错（TypeScript 结构类型在运行时被擦掉），所以「传了
+ * `includeOwn` 且 own 层工具真的被掩蔽」才是唯一可靠的判据。探测用一个
+ * 一次性 scope 完成，不碰生产注册表。
  *
  * 注意调用点在 `enabled` 判定之后：插件停用时保持完全惰性，不因宿主 core
- * 是官方版本而让 profile 起不来。
+ * 版本不对而让 profile 起不来。
  *
  * @param {object|undefined} tools - `ctx.tools` 服务。
  * @returns {void}
- * @throws {Error} 缺少定制 core 扩展时抛出。
+ * @throws {Error} 缺少准入扩展时抛出。
  */
-function assertUnifiedCore(tools) {
-  if (typeof tools?.catalog === "function" && typeof tools?.restrict === "function") return;
+function assertUnifiedCore(tools, probeScope) {
+  if (typeof tools?.catalog === "function" && typeof tools?.restrict === "function") {
+    if (supportsIncludeOwn(probeScope)) return;
+    throw new Error(
+      "dsh-tool-registry 需要 DSH core @deepseek-ai/dsh-tools 提供 " +
+        "restrict({ allow, includeOwn: true })（0.3.0 起 includeOwn 覆盖 own 层注册）；" +
+        "当前运行时的 restrict() 不认 includeOwn，own 层的 Team/MCP 工具会漏出准入。" +
+        "请升级到 0.3.0 及以后的定制 core，或停用本插件。",
+    );
+  }
   throw new Error(
-    "dsh-tool-registry 需要定制 core @deepseek-ai/dsh-tools（提供 tools.catalog(scope) 与 " +
-      "restrict({ allow, includeOwn: true })），版本不低于 0.2.2-rc.3.unified.1；" +
-      "当前运行时缺少这些扩展，是官方 core。请改用 0.2.2-rc.3.unified.1 或 " +
-      "0.2.2-rc.5.unified.1 定制 core，或停用本插件。",
+    "dsh-tool-registry 需要 DSH core @deepseek-ai/dsh-tools 提供 tools.catalog(scope) 与 " +
+      "restrict({ allow, includeOwn: true })；当前运行时缺少这些扩展。" +
+      "请改用 0.3.0 及以后的核心，或停用本插件。",
   );
 }
 
@@ -849,7 +927,15 @@ export function apply(ctx, config) {
   }
   const settings = readConfig(config);
   if (!settings.enabled) return;
-  assertUnifiedCore(ctx.tools);
+  // 能力探测需要一个带 scope 标签的上下文：core 的 `restrict()` 拒绝在无 scope
+  // 的上下文里工作（那会掩蔽所有 Agent）。探测 scope 是临时对象，探测完立即
+  // 释放，不碰任何生产 Agent。
+  const probeScope = createProbeScope(ctx);
+  try {
+    assertUnifiedCore(ctx.tools, probeScope);
+  } finally {
+    probeScope?.dispose?.();
+  }
   // 仅启用且 autoMetadata 开启时构造本实例的缓存与协调器。false 时连
   // dshHomePath() 都不调用，因此也没有缓存读写与 LLM 后台任务。
   const metadataRuntime = settings.autoMetadata ? createMetadataRuntime(ctx) : undefined;
@@ -875,9 +961,10 @@ export function apply(ctx, config) {
   }
   const vectorCoordinator = vectorRuntime?.coordinator;
 
-  // 0.7.1 模型下载 API：webServer/connection 是 **静态 inject** 的服务，
-  // 这里直接使用注入值，不再用 ctx.get 猜测/静默跳过。rc.5 官方插件模式：
-  // ctx.webServer.register({kind,path,handler}) + ctx.connection.requestRejection(req)；
+  // 0.7.1 模型下载 API：webServer 是 **静态 inject** 的服务，这里直接使用注入值，
+  // 不再用 ctx.get 猜测/静默跳过。0.3.0 官方插件模式：
+  // ctx.webServer.register({kind,path,auth:'required',handler})——路由级鉴权由 web server
+  // 在派发前完成（0.3.0 的 ctx.connection.requestRejection() 已移除）。
   // 缺服务时由 Cordis 依赖解析显式阻止 apply。
   const modelManager = new ModelDownloadManager({
     logger: ctx.logger,
@@ -885,14 +972,10 @@ export function apply(ctx, config) {
     timeoutMs: vectorSettings.timeoutMs,
   });
   const webServer = ctx.webServer;
-  const connection = ctx.connection;
   if (webServer === undefined || webServer === null || typeof webServer.register !== "function") {
     throw new TypeError("dsh-tool-registry 需要 webServer 服务（static inject）");
   }
-  if (connection === undefined || connection === null || typeof connection.requestRejection !== "function") {
-    throw new TypeError("dsh-tool-registry 需要 connection 服务（static inject）");
-  }
-  ctx.effect(() => registerModelApi({ webServer, connection, manager: modelManager, logger: ctx.logger }), "tool-registry: 模型下载 API");
+  ctx.effect(() => registerModelApi({ webServer, manager: modelManager, logger: ctx.logger }), "tool-registry: 模型下载 API");
   ctx.effect(() => () => modelManager.dispose(), "tool-registry: 模型下载任务释放");
 
   // 0.8.0 本地 ONNX 模型 API：与上面的 HTTP 路线**完全独立**——
@@ -930,7 +1013,6 @@ export function apply(ctx, config) {
     ctx.effect(
       () => registerOnnxModelApi({
         webServer,
-        connection,
         manager: onnxManager,
         installer: onnxInstaller,
         logger: ctx.logger,

@@ -5,6 +5,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Context } from "@deepseek-ai/cordis";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
+import { patchToolsCompat } from "./helpers/runtime-030.js";
+import * as NativeToolRegistry from "@deepseek-ai/dsh-tool-registry-native";
+import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
+import { MemorySessionDataService } from "@deepseek-ai/dsh-agent-loop-testkit";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { createScope } from "@deepseek-ai/dsh-scope";
 
@@ -35,8 +39,16 @@ function makeTool(name, description = `tool ${name}`, parameters = { type: "obje
 async function harness(options = {}) {
   const rootToolNames = options.rootToolNames ?? ["read", "write", "bash"];
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt);
+  await ctx.plugin(MemorySessionDataService);
+
+  await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
   await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   let llmCalls = 0;
   ctx.provide("llm", options.llm ?? {
     stream: () => {
@@ -380,8 +392,16 @@ test("dshHome 存在时不读写缓存文件（冷目录零 LLM）", async () =>
 /** 带 dshHome 的 harness：安装选项多传 dshHome（网关已不再消费它，验证不被破坏）。 */
 async function harnessWithHome(dshHome) {
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt);
+  await ctx.plugin(MemorySessionDataService);
+
+  await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
   await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   ctx.tools.register(makeTool("read", "Read a UTF-8 text file and return its contents."));
   const agent = { id: "a1" };
   const scope = createScope(ctx, agent);
@@ -557,8 +577,16 @@ async function harnessWithRealCatalog() {
     fs.readFileSync(new URL("./fixtures/catalog-toolset.json", import.meta.url), "utf8"),
   );
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt);
+  await ctx.plugin(MemorySessionDataService);
+
+  await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
   await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   let llmCalls = 0;
   ctx.provide("llm", {
     stream: () => {
@@ -721,11 +749,16 @@ test("动态工具（MCP/第三方）仍按实时名称与描述匹配，不被�
 // 依赖清理
 // ============================================================
 
-test("package.json 恢复 Task 4 直接依赖的两个 DSH peer", () => {
+test("package.json 声明 Task 4 直接依赖的两个 DSH peer（上界覆盖 0.3.x）", () => {
   const manifest = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const peers = manifest.peerDependencies ?? {};
-  assert.equal(peers["@deepseek-ai/dsh-llm"], ">=0.2.2-rc.1 <0.3.0");
-  assert.equal(peers["@deepseek-ai/dsh-home-paths"], ">=0.2.2-rc.1 <0.3.0");
+  // 上界放宽到 <0.4.0：0.2.2-rc.5 与 0.3.x 都满足，且不覆盖 0.2.1-rc.*。
+  assert.equal(peers["@deepseek-ai/dsh-llm"], ">=0.2.2-rc.1 <0.4.0");
+  assert.equal(peers["@deepseek-ai/dsh-home-paths"], ">=0.2.2-rc.1 <0.4.0");
+  assert.equal(peers["@deepseek-ai/dsh-tools"], ">=0.2.2-rc.3.unified.1 <0.4.0");
+  // 0.3.0 移除了 executor 概念，插件不再依赖 dsh-tool-executor-native。
+  assert.equal("@deepseek-ai/dsh-tool-executor-native" in peers, false,
+    "0.3.0 不再依赖 dsh-tool-executor-native");
 });
 
 test("审查跟进：package.json 的 dsh.client 声明设置页的客户端模块装载依赖", () => {

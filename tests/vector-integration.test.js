@@ -17,6 +17,10 @@ import os from "node:os";
 import path from "node:path";
 import { Context } from "@deepseek-ai/cordis";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
+import { patchToolsCompat } from "./helpers/runtime-030.js";
+import * as NativeToolRegistry from "@deepseek-ai/dsh-tool-registry-native";
+import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
+import { MemorySessionDataService } from "@deepseek-ai/dsh-agent-loop-testkit";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { createScope } from "@deepseek-ai/dsh-scope";
 
@@ -89,8 +93,16 @@ async function harness({ tools = [], vectorCoordinator, logs, onCatalog } = {}) 
       export: (message) => logs.push(`${message.type}: ${message.args.map(String).join(" ")}`),
     });
   }
-  await ctx.plugin(SystemPrompt);
+  await ctx.plugin(MemorySessionDataService);
+
+  await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
   await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   for (const [name, description] of tools) ctx.tools.register(makeTool(name, description));
 
   const agent = { id: "vector-agent" };

@@ -1,3 +1,6 @@
 node_modules
+node_modules-030
 *.log
 .DS_Store
+*.tgz
+.worktrees/

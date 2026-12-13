@@ -24,6 +24,9 @@ import { spawnSync } from "node:child_process";
 
 import { Context } from "@deepseek-ai/cordis";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
+import { patchToolsCompat } from "./helpers/runtime-030.js";
+import * as NativeToolRegistry from "@deepseek-ai/dsh-tool-registry-native";
+import { MemorySessionDataService } from "@deepseek-ai/dsh-agent-loop-testkit";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
 import AgentRegistry from "@deepseek-ai/dsh-agent";
@@ -68,9 +71,16 @@ async function runtime(options = {}) {
   process.env.DSH_HOME = TMP_HOME;
   const ctx = new Context();
   provideWebServices(ctx);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(ToolsService);
+  await ctx.plugin(MemorySessionDataService);
+
   await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
+  await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   await ctx.plugin(AgentRegistry);
   for (const name of options.rootTools ?? ["read", "write", "bash"]) {
     ctx.tools.register(makeTool(name));
@@ -609,8 +619,10 @@ test("resume 后历史已用的受管工具直接可调，无需重新激活", a
     },
   }, { surfaceOp: "append" });
   // 替换 agent 的 session：模拟 resume 后的会话（含历史）。
-  const { Session } = await import("@deepseek-ai/dsh-session");
-  agent.session = Session.create("resume-1", events, undefined);
+  // 0.3.0 的 Session 由 `Session.fromData` 构造，测试用 testkit 的
+  // `createUnpublishedSession`（Memory 数据源）拿到一个带事件的会话。
+  const { createUnpublishedSession } = await import("@deepseek-ai/dsh-agent-loop-testkit");
+  agent.session = await createUnpublishedSession(ctx, { id: "resume-1", seed: events });
 
   // 真实 resume 路径：detach（同步派发 agent/disposed，异步释放）→ 重新 enter
   // + announce（source: "resume"）。网关在重装时读到该会话历史并恢复激活。
@@ -720,6 +732,9 @@ import { Context } from "@deepseek-ai/cordis";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
+import { MemorySessionDataService } from "@deepseek-ai/dsh-agent-loop-testkit";
+import * as NativeToolRegistry from "@deepseek-ai/dsh-tool-registry-native";
+import { patchToolsCompat } from "./helpers/runtime-030.js";
 import AgentRegistry from "@deepseek-ai/dsh-agent";
 import { createScope } from "@deepseek-ai/dsh-scope";
 import { traps, TrapMetadataStore, TrapMetadataCoordinator, trapLlm, trapHomePath } from ${trapsUrl};
@@ -741,9 +756,16 @@ test("zero access", async (t) => {
   const { apply, name, inject } = await import(spec("/index.js") + "?task4-off=1");
   const ctx = new Context();
   provideWebServices(ctx);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(ToolsService);
+  await ctx.plugin(MemorySessionDataService);
+
   await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
+  await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   await ctx.plugin(AgentRegistry);
   ctx.provide("llm", trapLlm);
   ctx.tools.register({ name: "read", description: "Read a file.", parameters: { type: "object", properties: {} }, output: { schema: { type: "object" }, render: () => [] }, execute: async () => ({}) });
@@ -780,6 +802,9 @@ import { Context } from "@deepseek-ai/cordis";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
+import { MemorySessionDataService } from "@deepseek-ai/dsh-agent-loop-testkit";
+import * as NativeToolRegistry from "@deepseek-ai/dsh-tool-registry-native";
+import { patchToolsCompat } from "./helpers/runtime-030.js";
 import AgentRegistry from "@deepseek-ai/dsh-agent";
 import { createScope } from "@deepseek-ai/dsh-scope";
 import { traps } from ${trapsUrl};
@@ -808,9 +833,16 @@ test("lifecycle", async (t) => {
   const { apply, name, inject } = await import(spec("/index.js") + "?task4-on=1");
   const ctx = new Context();
   provideWebServices(ctx);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(ToolsService);
+  await ctx.plugin(MemorySessionDataService);
+
   await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
+  await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   await ctx.plugin(AgentRegistry);
   ctx.tools.register({ name: "read", description: "Read a file.", parameters: { type: "object", properties: {} }, output: { schema: { type: "object" }, render: () => [] }, execute: async () => ({}) });
   const agents = ["on-1", "on-2"].map((id) => {
@@ -854,6 +886,9 @@ import { Context } from "@deepseek-ai/cordis";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
+import { MemorySessionDataService } from "@deepseek-ai/dsh-agent-loop-testkit";
+import * as NativeToolRegistry from "@deepseek-ai/dsh-tool-registry-native";
+import { patchToolsCompat } from "./helpers/runtime-030.js";
 import AgentRegistry from "@deepseek-ai/dsh-agent";
 import { createScope } from "@deepseek-ai/dsh-scope";
 import { traps } from ${trapsUrl};
@@ -879,9 +914,16 @@ test("hmr", async (t) => {
   const { apply, name, inject } = await import(spec("/index.js") + "?task4-hmr=1");
   const ctx = new Context();
   provideWebServices(ctx);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(ToolsService);
+  await ctx.plugin(MemorySessionDataService);
+
   await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
+  await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   await ctx.plugin(AgentRegistry);
   ctx.tools.register({ name: "read", description: "Read a file.", parameters: { type: "object", properties: {} }, output: { schema: { type: "object" }, render: () => [] }, execute: async () => ({}) });
   const agent = { id: "hmr-1", session: { id: "hmr-1" }, status: "idle" };
@@ -928,6 +970,9 @@ import { Context } from "@deepseek-ai/cordis";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
+import { MemorySessionDataService } from "@deepseek-ai/dsh-agent-loop-testkit";
+import * as NativeToolRegistry from "@deepseek-ai/dsh-tool-registry-native";
+import { patchToolsCompat } from "./helpers/runtime-030.js";
 import AgentRegistry from "@deepseek-ai/dsh-agent";
 import { createScope } from "@deepseek-ai/dsh-scope";
 import { traps } from ${trapsUrl};
@@ -948,9 +993,16 @@ test("fail open", async (t) => {
   const { apply, name, inject } = await import(spec("/index.js") + "?task4-failopen=1");
   const ctx = new Context();
   provideWebServices(ctx);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(ToolsService);
+  await ctx.plugin(MemorySessionDataService);
+
   await ctx.plugin(SessionProjectionRegistry);
+
+  await ctx.plugin(SystemPrompt, {});
+
+  await ctx.plugin(ToolsService);
+
+  await ctx.plugin({ name: "native-tool-registry", inject: ["tools"], apply: NativeToolRegistry.apply });
+  patchToolsCompat(ctx);
   await ctx.plugin(AgentRegistry);
   const logs = [];
   ctx.logger.exporter({ colors: 0, export: (message) => logs.push(message) });
@@ -973,9 +1025,11 @@ test("fail open", async (t) => {
   assert.equal(result.status, 0, `子测试失败：\n${result.stdout}\n${result.stderr}`);
 });
 
-test("root inject 固定为 agents/tools/systemPrompt/webServer/connection；不新增 llm", async () => {
+test("root inject 固定为 agents/tools/systemPrompt/webServer；0.3.0 不再依赖 connection，不新增 llm", async () => {
   const { ctx, warnings } = await runtime();
-  assert.deepEqual(registryInject, ["agents", "tools", "systemPrompt", "webServer", "connection"]);
+  // 0.3.0：鉴权改由 web server 的路由级 `auth: "required"` 承担，
+  // `ctx.connection.requestRejection()` 已移除，所以不再需要 connection 服务。
+  assert.deepEqual(registryInject, ["agents", "tools", "systemPrompt", "webServer"]);
   assert.equal(registryInject.includes("llm"), false);
   const fiber = await loadPlugin(ctx, { enabled: true, autoMetadata: true });
   const { agent } = liveAgent(ctx, "no-llm");
