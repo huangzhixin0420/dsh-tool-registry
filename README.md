@@ -701,6 +701,13 @@ profile 直接 import 开发目录，源码一保存就通过 HMR 作用于线�
 
 **版本纪律**：打包后不得再改包内文件。要改就改源码、升版本号（patch 递增）、重新
 `npm pack`，再重装 tarball——不允许在同版本号下替换已打包的内容。本次发布版本为
+**0.11.0**（适配 DSH 0.3.0-rc.1 的 ToolRegistry 架构：`includeOwn` 准入在新 `restrict({ allow, includeOwn })` 上重写，
+不再依赖 executor 槽位与影子代理；新增 `lib/core-capabilities.js` 在运行时**实测**探测 core 能力——0.3.0 的
+`ToolRestriction` 是结构类型、运行时不校验未知键，传 `includeOwn` 给不认它的 core 不会报错，只会静默漏出 own 层，
+因此守卫用一个一次性 scope 实测「own 层注册的工具真的被掩蔽」而不是相信调用方声明的键名；移除 0.3.0 已废弃的
+`@deepseek-ai/dsh-tool-executor-native` peer，`dsh` 兼容上限从 `<0.3.0` 放宽到 `<0.4.0`。802 项测试在真实
+0.3.0 组合上全绿）
+
 **0.10.0**（`tool_search` 分页收紧：默认页 30 → **8**、上限 50 → **20**。44 条真实
 工具目录快照实测：每页上下文占用从约 3874 字符降到约 1033 字符（约 **-73%**）。
 非空查询被截断时 footer 追加「优先细化查询、确实要翻页再用 offset」的提示；空查询
