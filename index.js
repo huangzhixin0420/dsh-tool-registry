@@ -837,9 +837,14 @@ function createProbeScope(ctx) {
  * @returns {Promise<{NativeToolExecutor: new (ctx: object) => object}>} executor 类。
  */
 async function loadNativeToolExecutor() {
-  const mod = await import("@deepseek-ai/dsh-tool-executor-native");
-  return mod;
+  // 一次性缓存：0.2.2 代际的 import 只尝试一次，成功与失败都不重试，
+  // 避免每个 Agent 安装期重复 import 失败刷日志。
+  nativeExecutorModulePromise ??= import("@deepseek-ai/dsh-tool-executor-native");
+  return nativeExecutorModulePromise;
 }
+
+/** 0.2.2 专有 executor 包的动态 import 结果缓存（promise 在首次调用时创建）。 */
+let nativeExecutorModulePromise;
 
 /**
  * 启动能力守卫：确认运行时 core 提供统一准入扩展。

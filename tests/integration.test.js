@@ -749,13 +749,13 @@ test("动态工具（MCP/第三方）仍按实时名称与描述匹配，不被�
 // 依赖清理
 // ============================================================
 
-test("package.json 声明 Task 4 直接依赖的两个 DSH peer（上界覆盖 0.3.x）", () => {
+test("package.json 声明 Task 4 直接依赖的两个 DSH peer（上界覆盖 0.3.x 与 0.4.x）", () => {
   const manifest = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const peers = manifest.peerDependencies ?? {};
-  // 上界放宽到 <0.4.0：0.2.2-rc.5 与 0.3.x 都满足，且不覆盖 0.2.1-rc.*。
-  assert.equal(peers["@deepseek-ai/dsh-llm"], ">=0.2.2-rc.1 <0.4.0");
-  assert.equal(peers["@deepseek-ai/dsh-home-paths"], ">=0.2.2-rc.1 <0.4.0");
-  assert.equal(peers["@deepseek-ai/dsh-tools"], ">=0.2.2-rc.3.unified.1 <0.4.0");
+  // 上界放宽到 <0.5.0：0.2.2-rc.5、0.3.x 与 0.4.x（含 0.4.0-rc.1.unified.1）都满足，且不覆盖 0.2.1-rc.*。
+  assert.equal(peers["@deepseek-ai/dsh-llm"], ">=0.2.2-rc.1 <0.5.0");
+  assert.equal(peers["@deepseek-ai/dsh-home-paths"], ">=0.2.2-rc.1 <0.5.0");
+  assert.equal(peers["@deepseek-ai/dsh-tools"], ">=0.2.2-rc.3.unified.1 <0.5.0");
   // 0.3.0 移除了 executor 概念，插件不再依赖 dsh-tool-executor-native。
   assert.equal("@deepseek-ai/dsh-tool-executor-native" in peers, false,
     "0.3.0 不再依赖 dsh-tool-executor-native");

@@ -745,20 +745,23 @@ tarball 不得覆盖。`0.3.4` 曾于 2026-11-18 以双语检索形态单独实�
 | rc.3 线 | `0.2.2-rc.3` | `0.2.2-rc.3.unified.1` / `.unified.2`（schema 检索验证基线为 `.unified.2`） | **需要**（CLI 版本号低于兼容下限） |
 | rc.5 线 | `0.2.2-rc.5` | `0.2.2-rc.5.unified.1` | **不需要** |
 | **0.3.0 线** | `0.3.0-rc.1` | `0.3.0-rc.1`（**需带 `catalog(scope)` + `restrict({ includeOwn })`** 的定制 core） | 见下 |
+| **0.4.0 线** | `0.4.0-rc.1` | `0.4.0-rc.1`（**需带 `catalog(scope)` + `restrict({ includeOwn })`** 的定制 core，当前产物 `0.4.0-rc.1.unified.1`） | **不需要**（区间覆盖） |
 
 禁止把定制 core 单独塞进旧 `0.2.2-rc.1` 安装树，也不要把不同线的 core 混进
 同一运行根（反之亦然）。
 
-**0.3.0 线的额外要求**（0.11.0 起）：
+**0.3.0 / 0.4.0 线的额外要求**（0.11.0 起）：
 
-- 官方 `0.3.0-rc.1` 发布包的 `dsh-tools` **没有** `catalog(scope)`，`restrict()`
+- 官方 `0.3.0-rc.1` / `0.4.0-rc.1` 发布包的 `dsh-tools` **没有** `catalog(scope)`，`restrict()`
   也不认 `includeOwn`——那会让 own 层工具静默漏出准入。插件在 `apply()` 里
   **实测**这两个能力（见 `lib/core-capabilities.js`），不满足就**启动即报错**，
   给出可读提示，绝不静默放行。
-- 插件 `dsh.compatibility.dsh` 区间放宽到 `>=0.2.2-rc.3.unified.1 <0.4.0`：
+- 插件 `dsh.compatibility.dsh` 区间放宽到 `>=0.2.2-rc.3.unified.1 <0.5.0`：
   - **rc.5 运行根**：CLI `0.2.2-rc.5` 本身落在区间内，**免豁免**直装；
   - **0.3.0 运行根**：CLI `0.3.0-rc.1` 落在区间内，**免豁免**直装（前提是 core
     带上述两个扩展）；
+  - **0.4.0 运行根**：CLI `0.4.0-rc.1`（含 `0.4.0-rc.1.unified.1` 定制 core）落在
+    区间内，**免豁免**直装（前提是 core 带上述两个扩展）；
   - **rc.3 运行根**：CLI 版本号仍是 `0.2.2-rc.3`，低于下限，安装固定 tarball 前
     **必须**对插件 + CLI `0.2.2-rc.3` 使用官方 exact `allow-version` 豁免。
 
@@ -848,13 +851,13 @@ dsh plugin --profile <lab-profile> add link:/abs/path/dsh-tool-registry
 
 ## 兼容性与限制
 
-- **DSH 版本**：支持三条完整运行根——CLI/官方 bundle/全部 peer 为 `0.2.2-rc.3` +
+- **DSH 版本**：支持四条完整运行根——CLI/官方 bundle/全部 peer 为 `0.2.2-rc.3` +
   定制 core `0.2.2-rc.3.unified.1` / `.unified.2`（schema 检索验证基线为
-  `.unified.2`），或 `0.2.2-rc.5` + `0.2.2-rc.5.unified.1`，或 **`0.3.0-rc.1` +
-  带 `catalog(scope)` + `restrict({ includeOwn })` 的定制 core**。插件兼容声明为
-  `>=0.2.2-rc.3.unified.1 <0.4.0`：rc.5 与 0.3.0 运行根直接满足、免豁免；rc.3
-  运行根需官方 exact `allow-version`。依赖 `tools.catalog(scope)`、
-  `tools.restrict({ includeOwn: true })`、`agent.ctx`。
+  `.unified.2`），或 `0.2.2-rc.5` + `0.2.2-rc.5.unified.1`，或 **`0.3.0-rc.1` /
+  `0.4.0-rc.1` + 带 `catalog(scope)` + `restrict({ includeOwn })` 的定制 core**。
+  插件兼容声明为 `>=0.2.2-rc.3.unified.1 <0.5.0`：rc.5、0.3.0 与 0.4.0 运行根
+  直接满足、免豁免；rc.3 运行根需官方 exact `allow-version`。依赖
+  `tools.catalog(scope)`、`tools.restrict({ includeOwn: true })`、`agent.ctx`。
 - **core 能力守卫（启动即报错）**：`apply()` 在 `enabled` 判定后**实测** core 的
   `catalog(scope)` 与 `restrict({ includeOwn: true })`。不认这两个扩展的 core 上，
   插件直接抛出可读错误——不会拖到首个会话才 `TypeError`，也不会让 own 层

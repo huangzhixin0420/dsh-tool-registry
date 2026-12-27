@@ -243,7 +243,7 @@ test("index.js 源码顺序：首次 shadows.sync(ctx) 必须写在两个 regist
     idxRegister < idxSync && idxActivate < idxSync,
     `tools.register(searchTool/activateTool) 必须写在首次 shadows.sync(ctx) 之前（register@${idxRegister}/${idxActivate}, sync@${idxSync}）`,
   );
-  // 0.2.2 代际仍要能补 delegate（peer 区间覆盖 0.2.2-rc.5 与 0.3.x），
+  // 0.2.2 代际仍要能补 delegate（peer 区间覆盖 0.2.2、0.3.x 与 0.4.x），
   // 但 0.3.0 路径**不能**静态 import `dsh-tool-executor-native`——该包在 0.3.0
   // 不存在，静态 import 会让插件连加载都做不到（ERR_MODULE_NOT_FOUND）。
   assert.equal(

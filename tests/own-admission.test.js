@@ -547,12 +547,12 @@ test("core 版本与公共 catalog 接口在副本运行时可用", async () => 
   const pkg = require("@deepseek-ai/dsh-tools/package.json");
   assert.match(
     pkg.version,
-    /^0\.3\.0(-rc\.\d+)?$/,
-    `core 必须是 0.3.0 基线，实际：${pkg.version}`,
+    /^0\.[34]\.0(-rc\.\d+)?(\.unified\.\d+)?$/,
+    `core 必须是 0.3.0/0.4.0 基线（含 unified 定制版），实际：${pkg.version}`,
   );
-  assert.equal(typeof ToolsService.prototype.catalog, "function", "0.3.0 core 必须提供 catalog(scope)");
-  assert.equal(typeof ToolsService.prototype.setRoot, "function", "0.3.0 core 必须提供 setRoot()");
-  assert.equal(typeof ToolsService.prototype.setExecutor, "undefined", "0.3.0 已移除 executor 概念");
+  assert.equal(typeof ToolsService.prototype.catalog, "function", "0.3.0/0.4.0 core 必须提供 catalog(scope)");
+  assert.equal(typeof ToolsService.prototype.setRoot, "function", "0.3.0/0.4.0 core 必须提供 setRoot()");
+  assert.equal(typeof ToolsService.prototype.setExecutor, "undefined", "0.3.0/0.4.0 已移除 executor 概念");
   assertIsolatedCorePath(realpathSync(pkgPath));
 });
 
