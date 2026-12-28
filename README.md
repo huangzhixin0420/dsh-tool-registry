@@ -701,6 +701,8 @@ profile 直接 import 开发目录，源码一保存就通过 HMR 作用于线�
 
 **版本纪律**：打包后不得再改包内文件。要改就改源码、升版本号（patch 递增）、重新
 `npm pack`，再重装 tarball——不允许在同版本号下替换已打包的内容。本次发布版本为
+**0.11.1**（适配 DSH 0.4.0-rc.1：dsh peer 与 `compatibility.dsh` 上界放宽到 `<0.5.0`（`dsh-tools` 下界保留 `>=0.2.2-rc.3.unified.1`），动态 `import("@deepseek-ai/dsh-tool-executor-native")` 探测加一次性缓存；核心 ToolRegistry 与 includeOwn 逻辑不变，802 项测试全绿）。
+
 **0.11.0**（适配 DSH 0.3.0-rc.1 的 ToolRegistry 架构：`includeOwn` 准入在新 `restrict({ allow, includeOwn })` 上重写，
 不再依赖 executor 槽位与影子代理；新增 `lib/core-capabilities.js` 在运行时**实测**探测 core 能力——0.3.0 的
 `ToolRestriction` 是结构类型、运行时不校验未知键，传 `includeOwn` 给不认它的 core 不会报错，只会静默漏出 own 层，
